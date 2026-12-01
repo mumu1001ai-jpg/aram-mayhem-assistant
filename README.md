@@ -179,6 +179,29 @@ POST /scan    /refresh    /overlay/start    /overlay/stop
 - Windows 的普通置顶窗口不能覆盖独占全屏；这不是识别失败。
 - 切到无边框后图标仍在原位置，点击即可展开。
 
+### 安装失败：没有写入权限 / EPERM
+如果日志里出现：
+
+```text
+ERR_PNPM_EPERM ... rename '...\node_modules\aram-mayhem-dsh_tmp_...'
+  -> '...\node_modules\aram-mayhem-dsh'
+```
+
+这通常不是磁盘 ACL，而是**卸载本地目录版后残留的 junction（目录链接）**，或旧插件进程仍占用目录。按下面清理：
+
+1. 先关闭桌面「海」图标，并退出 DSH；
+2. 确认 profile 目录（DSH 里运行 PowerShell 时可直接用 `$env:DSH_PROFILE_DIR`）；
+3. 删除残留链接（只删链接，不删源码目录）：
+
+   ```powershell
+   $profile = "$env:USERPROFILE\.dsh\profiles\desktop"  # 按实际 profile 修改
+   cmd /c rmdir "$profile\node_modules\aram-mayhem-dsh"
+   ```
+
+4. 重新打开 DSH，在 **Plugins → Add plugin** 选择 npm 包 `aram-mayhem-dsh`，或选择解压后的目录。
+
+> 不要在同一次运行中把「本地目录版」直接覆盖安装成 npm 版；先卸载、关闭 DSH、清掉 `node_modules\aram-mayhem-dsh` 残留，再安装。正常卸载 npm 版不会留下这个目录。
+
 ### 侧边栏没有「海斗助手」
 - 确认 bundle 已安装并启用；
 - 新开一个会话/刷新 DSH 页面；
