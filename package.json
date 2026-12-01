@@ -2,7 +2,7 @@
   "name": "aram-mayhem-dsh",
   "version": "0.3.2",
   "type": "module",
-  "description": "ARAM: Mayhem companion for DSH: a screen-top desktop icon plus a sidebar page with local LCU state, champion/augment statistics, builds and screen OCR, with eight agent tools.",
+  "description": "ARAM: Mayhem companion for DSH: an on-demand local service, screen-top desktop icon, sidebar page with LCU state, champion/augment statistics, builds and screen OCR, with nine agent tools.",
   "license": "MIT",
   "author": "mumu1001ai-jpg",
   "repository": {
