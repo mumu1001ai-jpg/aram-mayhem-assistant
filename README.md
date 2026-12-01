@@ -1,0 +1,209 @@
+# 海斗助手 · ARAM: Mayhem DSH 插件
+
+[![npm](https://img.shields.io/npm/v/aram-mayhem-dsh.svg)](https://www.npmjs.com/package/aram-mayhem-dsh)
+[![GitHub](https://img.shields.io/badge/GitHub-mumu1001ai--jpg%2Faram--mayhem--assistant-181717?logo=github)](https://github.com/mumu1001ai-jpg/aram-mayhem-assistant)
+[![License: MIT](https://img.shields.io/badge/code-MIT-2F9E62.svg)](LICENSE)
+[![Data: CC BY-NC 4.0](https://img.shields.io/badge/data-CC%20BY--NC%204.0-C8AA6E.svg)](THIRD_PARTY_NOTICES.md)
+
+把《英雄联盟》**海克斯大乱斗**（ARAM: Mayhem）的选人、推荐海克斯和出装数据搬进 DeepSeek Harness。
+
+- **屏幕置顶小图标（主入口）**：插件启动后自动出现一枚金色六边形「海」图标；点击展开为悬浮窗，查看英雄、推荐海克斯和出装，再次收起。窗口置顶、可拖动、记住位置。
+- **DSH 侧边栏页面**：保留完整的「海斗助手」页面（选人 / 推荐海克斯 / 出装），作为副屏或大窗口视图；右上角有 **「桌面图标 开/关」** 开关。
+- **八个 `aram_*` 工具**：让模型查询英雄胜率、海克斯推荐分、出装、当前 LCU 状态，并打开/关闭桌面图标。
+- **本地 Python 服务**：复用统计、LCU、OCR 模块，不依赖 Qt 的页面通过 DSH Host 的 `/aram-api` 同源代理访问；桌面图标直接访问本地服务。
+- **只读**：不读取游戏内存、不自动选人/点海克斯、不修改客户端。
+
+![插件详情插画](docs/preview.svg)
+
+## 安装
+
+这个目录本身就是 DSH bundle（包含 `package.json` / `cordis.patch.yml` / `client.js` / `scripts/desktop_overlay.py`）。
+
+**从 npm 安装：**
+
+```powershell
+dsh plugin add aram-mayhem-dsh
+```
+
+也可以在 DSH 的 **Plugins → Add plugin** 里填写 npm 包名，或选择本目录安装。
+
+**从源码安装：**
+
+```powershell
+cd aram-mayhem-assistant
+python -m pip install -r requirements-dsh.txt
+```
+
+也可以直接运行 `.\install.ps1`（完整依赖），或 `.\install.ps1 -Minimal`（只装图标/页面/LCU，不装 OCR）；不熟悉 PowerShell 的话双击 `install.bat` 即可。桌面图标需要 **PySide6**（已包含在依赖中）。然后在 DSH 的 **Plugins** 里用 **Add plugin** 安装本目录（或由 Agent 用 `plugin_manager install_bundle` 安装）。安装后：
+
+1. 屏幕右上角自动出现「海」图标（插件配置 `overlay: true`）；
+2. 点击图标展开；点「收起」或按 `Esc` 缩回；点击游戏/其他窗口也会自动缩回；
+3. 侧边栏也会出现「海斗助手」页面；
+4. 新开会话后，模型即可使用 `aram_*` 工具。
+
+> 修改 `pythonPath` 可编辑 `cordis.patch.yml` 的配置。页面与服务固定使用 `127.0.0.1:8123`。若图标未出现，让 Agent 调用 `aram_overlay open`，或检查 `logs/overlay.log`。
+
+### 手动启动服务/图标（排查用）
+
+```powershell
+python scripts/dsh_service.py --port 8123 --root .
+python scripts/desktop_overlay.py --root . --api http://127.0.0.1:8123
+# 浏览器/DSH 页面打开 http://127.0.0.1:8123/health
+```
+
+## 分享给好友
+
+运行打包脚本，生成可直接转发的 zip：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\package_share.ps1
+# 输出：dist\aram-mayhem-assistant-<version>.zip
+```
+
+压缩包内含插件本体、内置数据、`install.ps1` 和中文安装说明 `INSTALL.zh-CN.txt`，不包含本机的缓存、日志和显示偏好。
+
+好友收到后：
+
+1. 解压到一个固定目录（不要直接在压缩包里运行）；
+2. 安装 Python 3.11+（勾选 Add python.exe to PATH）；
+3. 双击 `install.bat`，或在目录内运行：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+   只想快速试用图标/页面/LCU、不装 OCR，可加 `-Minimal`；
+4. DSH → Plugins → Add plugin → 选择解压后的目录（包含 `package.json`）；
+5. 启用即可。
+
+不要直接选 zip 文件；DSH 安装的是解压后的目录。游戏内显示图标仍需**无边框/窗口化**。
+
+## 桌面图标
+
+- 默认折叠为 68×68 的六边形图标，**收起时自动贴右边界**（距右 14px、距上 96px），不会停在屏幕中间；绿色圆点表示 LCU 已连接。
+- 点击展开：英雄 / 推荐海克斯 / 出装三个页签。
+- 点标题栏「收起」、按 `Esc`，或点击游戏/其他窗口时自动缩回小图标，不会一直挡着游戏。
+- **游戏必须使用「无边框」或「窗口化」**：独占全屏会盖住所有 Windows 置顶窗口，图标和 OCR 都无法显示/截图。游戏内按 Esc → 视频 → 窗口模式 → 无边框。
+- 展开后可以拖动标题栏移动；收起时仍会归位到右边界。
+- 海克斯品质使用官方配色：**棱彩**为青→紫→金的虹彩渐变，**黄金**为金色，**白银**为银灰；页面和桌面图标保持一致。
+- 游戏中如果服务是在选人结束后才启动，会通过 **Live Client Data API** 读取当前英雄，不要求重新进选人。
+- 关闭图标或页面开关会退出进程并记住「关闭」，下次插件加载不会再自动弹出；点页面开关或调用 `aram_overlay open` 可重新打开。
+- 页面右上角的 **「桌面图标 开/关」** 开关会立即启动/关闭图标，并把偏好保存到 `config/overlay_pref.json`；关闭后即使重载插件也不会自动弹出。
+
+## 页面
+
+| 页签 | 内容 |
+|---|---|
+| 选人 | 我的英雄胜率/T0–T3/排名、推荐取向；备战席胜率对比、首选海克斯；点击备战席预览出装 |
+| 推荐海克斯 | 始终显示当前/预览英雄的版本推荐；对局中手动/自动扫描后，再叠加「本局识别」的卡片评分、置信度、差值、选取率和样本 |
+| 出装 | 出门装、核心三件套、鞋子、召唤师技能、命运之武器参考、技能加点 |
+
+页面顶部显示数据版本、LCU 连接状态与当前阶段；也可以用搜索框在没有客户端时查询任意英雄。
+
+### 对局内 OCR
+
+- 用 `mss` 截取游戏客户区，RapidOCR 纯 CPU 识别中文卡牌标题。
+- 默认关闭自动扫描；开启后只在「推荐海克斯」页签打开时每 6 秒扫描一次，也可点「立即扫描」。
+- 建议游戏使用**无边框/窗口化**；独占全屏可能截到黑屏。
+- 识别区域由 `config/settings.json` 的 `vision.region` 控制；默认 `[0.06, 0.12, 0.88, 0.76]`（相对客户区）。
+- OCR 只读屏幕，不注入游戏、不自动点击卡片。
+
+**注意**：桌面图标是真正的 Windows 置顶悬浮窗；DSH 页面位于 Harness 窗口内，适合副屏。原来的 PySide 完整桌面版仍保留在 `src/main.py`，作为可选 legacy 入口。
+
+## Agent 工具
+
+| 工具 | 作用 |
+|---|---|
+| `aram_status` | 数据版本、样本量、来源、LCU 状态、当前英雄 |
+| `aram_champion` | 英雄胜率/评级/排名 + 推荐海克斯 + 出装摘要 |
+| `aram_augment_rank` | 指定英雄对一组海克斯（名称或 ID）评分排序 |
+| `aram_build` | 出门/核心/鞋子/召唤师技能/加点/命运之武器 |
+| `aram_lcu` | 当前客户端阶段、队列、我的英雄和备战席 |
+| `aram_scan` | 对局中截图 OCR 当前海克斯卡片并评分 |
+| `aram_refresh` | 从授权数据 URL 下载并原子替换本地缓存 |
+| `aram_overlay` | 打开 / 关闭 / 查询桌面置顶图标 |
+
+工具与页面复用同一个服务方法；工具不会越过用户执行游戏操作。
+
+## 数据与许可
+
+- **代码**：MIT（见 [LICENSE](LICENSE)）。
+- **内置统计**：`data/seed_16.23.json`，来自 [AramHex 数据仓库](https://github.com/czgreat/aramhex-data) 的 16.23 国服常规快照，截止 2026-11-26，8,401,866 场有效对局。
+- **统计协议**：**CC BY-NC 4.0**，必须署名、**禁止商业使用**。引用：海克斯大乱斗统计数据（github.com/czgreat/aramhex-data），CC BY-NC 4.0。
+- 统计是部分对局样本；海克斯持有与获胜是相关关系，不代表因果；低样本组合波动大。
+- 商业使用必须替换数据源并移除内置快照。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+### 刷新数据
+
+```powershell
+python scripts/sync_data.py --accept-license
+```
+
+或让模型调用 `aram_refresh`（需要 `data.stats_url` 或传入 URL）。服务会校验数据格式并原子导入 `data/cache/dsh_stats.sqlite3`，不破坏旧缓存。
+
+## 页面/服务结构
+
+```text
+aram-mayhem-assistant/
+├── package.json                 # DSH bundle manifest
+├── cordis.patch.yml             # Host 行、pythonPath、overlay
+├── index.js                     # Host 插件：拉起服务、注册 aram_* 工具、自动启动图标
+├── client.js                    # DSH Web 页面 + 侧边栏入口
+├── scripts/desktop_overlay.py   # 屏幕置顶小图标 / 展开悬浮窗
+├── scripts/dsh_service.py       # 本地 HTTP 服务
+├── icon.svg / locale/ / docs/   # Plugin Manager 展示资源
+├── src/                         # 复用统计、LCU、OCR 模块
+├── data/seed_16.23.json         # 内置快照（CC BY-NC 4.0）
+├── config/settings.json         # OCR 区域、数据源
+├── requirements-dsh.txt
+└── src/main.py                  # 可选 legacy PySide 桌面版
+```
+
+服务端点：
+
+```text
+GET  /health  /meta  /snapshot  /champions  /champion  /augments  /build
+GET  /overlay/status
+POST /scan    /refresh    /overlay/start    /overlay/stop
+```
+
+## 常见问题
+
+### 桌面「海」图标没有出现
+1. 如果正在游戏，先把游戏切到**无边框**（独占全屏会盖住置顶图标）；
+2. 让 Agent 调用 `aram_overlay open`；
+3. 确认 `python -m pip install -r requirements-dsh.txt`（需要 PySide6）；
+4. 手动运行 `python scripts/desktop_overlay.py --root .` 看报错；
+5. 查看 `logs/overlay.log`；如果提示已有实例，先运行 `aram_overlay close`。
+
+### 图标在游戏里看不到
+- 九成是游戏用了**独占全屏**（`game.cfg` 的 `WindowMode=0`）。按 Esc → 视频 → 窗口模式改成**无边框**。
+- Windows 的普通置顶窗口不能覆盖独占全屏；这不是识别失败。
+- 切到无边框后图标仍在原位置，点击即可展开。
+
+### 侧边栏没有「海斗助手」
+- 确认 bundle 已安装并启用；
+- 新开一个会话/刷新 DSH 页面；
+- 查看 Plugin Manager 的 bundle 详情与错误。
+
+### 页面显示「本地服务未启动」
+1. 确认 Python 可用：`python --version`；
+2. 安装依赖：`python -m pip install -r requirements-dsh.txt`；
+3. 手动运行 `python scripts/dsh_service.py --port 8123 --root .`，打开 `http://127.0.0.1:8123/health` 检查；
+4. 服务固定使用 8123；端口被占用时先关闭旧进程。
+
+### 扫描不到海克斯
+- 游戏用无边框/窗口化；
+- 在 `config/settings.json` 扩大 `vision.region`，或降低 `vision.match_threshold`；
+- 首次 OCR 加载模型需要时间，稍等再点「立即扫描」；
+- 检查服务日志 `logs/dsh-service.log`。
+
+### 数据太旧
+页面显示的是内置 16.23 快照，不是实时全服数据。运行 `scripts/sync_data.py` 或配置 `data.stats_url` 后使用 `aram_refresh`。
+
+## 已知限制
+
+- 桌面图标是独立的置顶窗口；DSH 页面属于 Harness UI，不跟随游戏窗口移动。
+- 桌面图标需要 PySide6 与可用的桌面会话；无头/远程环境只能使用页面或工具。
+- OCR 对分辨率、UI 缩放、字体渲染敏感；可能误识别，推荐分已做样本平滑和阈值控制。
+- 技能加点默认为通用模板，可用 `config/skill_orders.json` 覆盖后重建数据；出门装/鞋子是按定位推荐，不是严格胜率统计。
+- LCU 是非公开接口，客户端更新可能导致字段变化；游戏内当前英雄会尝试用 Live Client Data API 兜底。
+- 内置统计禁止商业使用。

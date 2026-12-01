@@ -1,0 +1,6 @@
+- insert:
+    - id: aram-mayhem
+      name: 'aram-mayhem-dsh'
+      config:
+        pythonPath: python
+        overlay: true

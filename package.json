@@ -1,0 +1,72 @@
+{
+  "name": "aram-mayhem-dsh",
+  "version": "0.3.0",
+  "type": "module",
+  "description": "ARAM: Mayhem companion for DSH: a screen-top desktop icon plus a sidebar page with local LCU state, champion/augment statistics, builds and screen OCR, with eight agent tools.",
+  "license": "MIT",
+  "author": "mumu1001ai-jpg",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mumu1001ai-jpg/aram-mayhem-assistant.git"
+  },
+  "homepage": "https://github.com/mumu1001ai-jpg/aram-mayhem-assistant#readme",
+  "bugs": {
+    "url": "https://github.com/mumu1001ai-jpg/aram-mayhem-assistant/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "league-of-legends",
+    "aram",
+    "mayhem",
+    "lcu",
+    "ocr"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "assets/icon-180.png",
+    "scripts/dsh_service.py",
+    "scripts/desktop_overlay.py",
+    "src",
+    "data/seed_16.23.json",
+    "data/README.md",
+    "data/cache/.gitkeep",
+    "config/settings.json",
+    "requirements-dsh.txt",
+    "requirements-core.txt",
+    "install.ps1",
+    "install.bat",
+    "INSTALL.zh-CN.txt",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "prepack": "node scripts/clean-pycache.cjs",
+    "pack:share": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package_share.ps1"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

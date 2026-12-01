@@ -1,0 +1,439 @@
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+/**
+ * Host half of the ARAM: Mayhem DSH plugin.
+ *
+ * It owns the local Python service and exposes its operations as agent tools.
+ * The client page (client.js) talks to the same service over loopback.
+ */
+export const name = 'aram-mayhem'
+export const inject = ['tools', 'systemPrompt', 'webServer']
+
+const DEFAULTS = {
+  pythonPath: 'python',
+  host: '127.0.0.1',
+  port: 8123,
+  overlay: true,
+}
+
+const here = dirname(fileURLToPath(import.meta.url))
+const serviceScript = join(here, 'scripts', 'dsh_service.py')
+
+/** @param {unknown} value */
+const asText = value => [{ type: 'text', text: String(value) }]
+
+/** @param {Record<string, unknown>} properties @param {string[]} required */
+const objectSchema = (properties, required = []) => ({
+  type: 'object',
+  properties,
+  ...(required.length ? { required } : {}),
+})
+
+function fmtPct(value) {
+  return typeof value === 'number' ? `${(value * 100).toFixed(1)}%` : '--'
+}
+
+function fmtEval(item) {
+  const a = item.augment || {}
+  const tags = (item.tags || []).filter(Boolean)
+  return `${a.name}（${a.rarity_label || a.rarity || '?'}，${item.tier}）`
+    + ` ${Number(item.score || 0).toFixed(0)} 分`
+    + `｜胜率 ${item.win_rate_label || fmtPct(item.adjusted_win_rate)}`
+    + `｜差值 ${item.delta_label || '0.0'}pp`
+    + `｜选取 ${item.pick_rate_label || '--'}`
+    + `｜样本 ${Number(item.games || 0).toLocaleString('en-US')}`
+    + (tags.length ? `｜${tags.join(' / ')}` : '')
+}
+
+function fmtChampion(summary) {
+  const c = summary.champion
+  const lines = [
+    `${c.name}（${c.title}）${c.tier}｜胜率 ${c.win_rate_label}｜排名 ${c.rank}｜选取 ${c.pick_rate_label}｜样本 ${Number(c.games || 0).toLocaleString('en-US')}`,
+    `推荐取向：${summary.style_label || '均衡强化'}`,
+  ]
+  if (summary.top_augments?.length) {
+    lines.push('', '推荐海克斯：')
+    summary.top_augments.forEach((item, index) => lines.push(`${index + 1}. ${fmtEval(item)}`))
+  }
+  if (summary.build) {
+    lines.push('', buildBrief(summary.build))
+    if (summary.build.notes) lines.push(summary.build.notes)
+  }
+  return lines.join('\n')
+}
+
+function buildBrief(build) {
+  const names = items => (items || []).map(item => item.name).join(' + ') || '暂无'
+  const cores = (build.core_builds || []).map((core, index) =>
+    `${index + 1}) ${(core.items || []).map(item => item.name).join(' → ')}（${core.win_rate_label}，${Number(core.games || 0).toLocaleString('en-US')} 局）`,
+  )
+  const destiny = build.destiny
+    ? `${(build.destiny.items || []).map(item => item.name).join(' / ')}（${build.destiny.win_rate_label}，${Number(build.destiny.games || 0).toLocaleString('en-US')} 局）`
+    : '暂无达标样本'
+  return [
+    `出门装：${names(build.starting_items)}`,
+    `核心：${cores.join('；') || '暂无'}`,
+    `鞋子：${names(build.boots)}`,
+    `召唤师技能：${(build.spells || []).join(' + ') || '暂无'}`,
+    `技能加点：${(build.skill_priority || []).join(' → ') || '暂无'}（${build.skill_note || '通用模板'}）`,
+    `命运之武器：${destiny}`,
+  ].join('\n')
+}
+
+/**
+ * @param {import('@deepseek-ai/cordis').Context} ctx
+ * @param {Partial<typeof DEFAULTS>} [config]
+ */
+export function apply(ctx, config = {}) {
+  const cfg = { ...DEFAULTS, ...config }
+  const base = `http://${cfg.host}:${cfg.port}`
+  let child = null
+  let starting = null
+  let metaCache = null
+  let metaAt = 0
+
+  async function alive() {
+    try {
+      const response = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1200) })
+      if (!response.ok) return false
+      const data = await response.json().catch(() => null)
+      return data?.service === 'aram-mayhem-dsh'
+    } catch {
+      return false
+    }
+  }
+
+  async function ensure() {
+    if (await alive()) return
+    if (starting) return starting
+    starting = (async () => {
+      if (!existsSync(serviceScript)) throw new Error(`本地服务脚本不存在：${serviceScript}`)
+      if (!child) {
+        child = spawn(cfg.pythonPath, [serviceScript, '--port', String(cfg.port), '--root', here], {
+          cwd: here,
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+        })
+        child.on('error', () => { child = null })
+        child.on('exit', () => { child = null })
+        child.unref()
+      }
+      const deadline = Date.now() + 60_000
+      while (Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 700))
+        if (await alive()) return
+      }
+      throw new Error(
+        `海斗助手服务启动超时（${base}）。请确认 ${cfg.pythonPath} 可用并安装依赖：`
+        + `python -m pip install -r "${join(here, 'requirements-dsh.txt')}"`,
+      )
+    })()
+    try {
+      return await starting
+    } finally {
+      starting = null
+    }
+  }
+
+  async function request(path, options = {}) {
+    await ensure()
+    const response = await fetch(`${base}${path}`, {
+      ...options,
+      signal: options.signal || AbortSignal.timeout(180_000),
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(data.error || `海斗助手服务返回 HTTP ${response.status}`)
+    return data
+  }
+
+  /**
+   * Relay page requests through DSH's own origin.  Electron loads the SPA as
+   * app://app and file:// pages have an opaque origin, so a direct fetch to
+   * 127.0.0.1 can be rejected by CORS/PNA even when the service is healthy.
+   * The page uses /aram-api/*; DSH's web server forwards it to this handler.
+   */
+  async function proxy(req, res) {
+    try {
+      await ensure()
+      const chunks = []
+      for await (const chunk of req) chunks.push(chunk)
+      const body = chunks.length ? Buffer.concat(chunks) : undefined
+      const incoming = (req.url || '/').replace(/^\/aram-api/, '') || '/'
+      const headers = { Accept: 'application/json' }
+      if (req.headers['content-type']) headers['Content-Type'] = req.headers['content-type']
+      const upstream = await fetch(`${base}${incoming}`, {
+        method: req.method || 'GET',
+        headers,
+        body: req.method && !['GET', 'HEAD'].includes(req.method) ? body : undefined,
+        signal: AbortSignal.timeout(180_000),
+      })
+      const payload = Buffer.from(await upstream.arrayBuffer())
+      res.statusCode = upstream.status
+      res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/json; charset=utf-8')
+      res.setHeader('Cache-Control', 'no-store')
+      res.end(payload)
+    } catch (error) {
+      res.statusCode = 502
+      res.setHeader('Content-Type', 'application/json; charset=utf-8')
+      res.end(JSON.stringify({
+        ok: false,
+        error: `海斗助手本地服务不可达：${error?.message || error}`,
+      }))
+    }
+  }
+
+  const get = path => request(path)
+  const post = (path, body) => request(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    body: JSON.stringify(body || {}),
+  })
+
+  async function dataNote() {
+    try {
+      if (!metaCache || Date.now() - metaAt > 60_000) {
+        metaCache = await get('/meta')
+        metaAt = Date.now()
+      }
+      return `数据 ${metaCache.patch || '--'} · ${metaCache.source || '--'} · ${metaCache.license || '--'}`
+        + ` · 更新 ${metaCache.updated_label || '--'}；部分对局样本，相关不等于因果。`
+    } catch {
+      return '数据为部分对局样本；相关不等于因果。'
+    }
+  }
+
+  const definitions = {}
+
+  definitions.aram_status = {
+    name: 'aram_status',
+    description: 'Report the local ARAM: Mayhem data snapshot and current League client state: patch, sample size, '
+      + 'data source, LCU connection, queue and current champion. Use it before making version-specific claims.',
+    parameters: objectSchema({}, []),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async () => {
+      const health = await get('/health')
+      const snapshot = await get('/snapshot')
+      const meta = snapshot.meta || {}
+      const lcu = snapshot.lcu || {}
+      const state = snapshot.champ_select
+      const lines = [
+        `数据：${meta.label || meta.patch || '--'}｜来源 ${meta.source || '--'}｜协议 ${meta.license || '--'}`,
+        `样本：${Number(meta.matches || 0).toLocaleString('en-US')} 场｜更新 ${meta.updated_label || '--'}｜英雄 ${health.counts?.champions ?? '?'}｜海克斯 ${health.counts?.augments ?? '?'}`,
+        `LCU：${lcu.connected ? `已连接（${lcu.phase}）` : '未连接'}${lcu.queue_name ? `｜队列 ${lcu.queue_id} ${lcu.queue_name}` : ''}${lcu.error ? `｜${lcu.error}` : ''}`,
+      ]
+      if (state?.my_champion_id) {
+        lines.push(`我的英雄 ID：${state.my_champion_id}${snapshot.my_champion ? `（${snapshot.my_champion.champion.name}）` : ''}`)
+      } else if (snapshot.my_champion?.champion) {
+        lines.push(`当前英雄：${snapshot.my_champion.champion.name}（${snapshot.my_champion.champion.tier}，${snapshot.my_champion.champion.win_rate_label}）`)
+      }
+      lines.push('', '统计为部分国服对局样本；海克斯持有与获胜是相关关系，不是因果。')
+      return lines.join('\n')
+    },
+  }
+
+  definitions.aram_champion = {
+    name: 'aram_champion',
+    description: 'Look up one champion\'s ARAM: Mayhem win rate, tier, rank, recommended augments and build. '
+      + 'Use champion names, aliases or numeric Riot champion IDs.',
+    parameters: objectSchema({
+      champion: { type: 'string', description: 'Champion name, alias or numeric ID, e.g. 亚索, Yasuo, 157.' },
+      top: { type: 'integer', description: 'How many augment recommendations to include, 1-8. Default 5.' },
+    }, ['champion']),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async args => {
+      const top = Math.min(Math.max(Math.round(Number(args?.top ?? 5)) || 5, 1), 8)
+      const data = await get(`/champion?champion=${encodeURIComponent(String(args?.champion ?? ''))}&top=${top}`)
+      return `${fmtChampion(data.summary)}\n\n${await dataNote()}`
+    },
+  }
+
+  definitions.aram_build = {
+    name: 'aram_build',
+    description: 'Get the ARAM: Mayhem starting items, core builds, boots, summoner spells, skill order and '
+      + 'Weapon of Destiny item reference for one champion.',
+    parameters: objectSchema({
+      champion: { type: 'string', description: 'Champion name, alias or numeric ID.' },
+    }, ['champion']),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async args => {
+      const data = await get(`/build?champion=${encodeURIComponent(String(args?.champion ?? ''))}`)
+      return `${data.champion.name}（${data.champion.title}）${data.champion.tier}｜胜率 ${data.champion.win_rate_label}\n\n`
+        + (data.build ? buildBrief(data.build) : '暂无出装数据。')
+        + (data.build?.notes ? `\n\n${data.build.notes}` : '')
+        + `\n\n${await dataNote()}`
+    },
+  }
+
+  definitions.aram_augment_rank = {
+    name: 'aram_augment_rank',
+    description: 'Rank augment choices for one champion. Omit augments to get the champion\'s top recommendations; '
+      + 'pass a comma-separated list of names or IDs to compare specific cards.',
+    parameters: objectSchema({
+      champion: { type: 'string', description: 'Champion name, alias or numeric ID.' },
+      augments: { type: 'string', description: 'Optional comma-separated augment names or IDs, e.g. 命运之武器,尤里卡.' },
+      top: { type: 'integer', description: 'Maximum results, 1-10. Default 5.' },
+    }, ['champion']),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async args => {
+      const top = Math.min(Math.max(Math.round(Number(args?.top ?? 5)) || 5, 1), 10)
+      const q = new URLSearchParams({
+        champion: String(args?.champion ?? ''),
+        augments: String(args?.augments ?? ''),
+        top: String(top),
+      })
+      const data = await get(`/augments?${q}`)
+      if (!data.evaluations?.length) return '没有找到对应的海克斯数据。'
+      return `${data.evaluations.map((item, index) => `${index + 1}. ${fmtEval(item)}`).join('\n')}\n\n${await dataNote()}`
+    },
+  }
+
+  definitions.aram_lcu = {
+    name: 'aram_lcu',
+    description: 'Read the local League client state without automating anything: game phase, queue, my champion, '
+      + 'and the ARAM bench. Returns a clear disconnected state when the client or game is unavailable.',
+    parameters: objectSchema({}, []),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async () => {
+      const snapshot = await get('/snapshot')
+      const lcu = snapshot.lcu || {}
+      const state = snapshot.champ_select
+      const lines = [
+        `LCU：${lcu.connected ? '已连接' : '未连接'}｜阶段 ${lcu.phase || '--'}${lcu.queue_name ? `｜队列 ${lcu.queue_id} ${lcu.queue_name}` : ''}`,
+      ]
+      if (lcu.error) lines.push(`说明：${lcu.error}`)
+      if (state) {
+        lines.push(`我的英雄：${snapshot.my_champion?.champion?.name || state.my_champion_id || '未知'}`)
+        const bench = snapshot.bench || []
+        if (bench.length) {
+          lines.push('备战席：' + bench.map(item => {
+            const c = item.champion
+            return `${c.name} ${c.tier} ${c.win_rate_label}`
+          }).join('｜'))
+        }
+      } else if (snapshot.my_champion?.champion) {
+        lines.push(`当前英雄：${snapshot.my_champion.champion.name}（${snapshot.my_champion.champion.tier}，${snapshot.my_champion.champion.win_rate_label}）`)
+      }
+      return lines.join('\n')
+    },
+  }
+
+  definitions.aram_scan = {
+    name: 'aram_scan',
+    description: 'Run the local screen OCR scan for the in-game augment card selection. It reads the game client '
+      + 'area only, maps card titles to augments, and ranks them for the current or specified champion. '
+      + 'Use only when the user is in an ARAM: Mayhem game and asks about the current cards.',
+    parameters: objectSchema({
+      champion: { type: 'string', description: 'Optional champion name/ID; omit to use the champion detected in champ select.' },
+    }, []),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async args => {
+      const data = await post('/scan', { champion: args?.champion || undefined })
+      if (!data.ok) return `识别失败：${data.error || '未知原因'}`
+      if (!data.matches?.length) return '没有识别到海克斯卡片。请确认游戏使用无边框/窗口化，并调整识别区域。'
+      const lines = [`识别到 ${data.matches.length} 张卡片：${data.matches.map(item => `${item.name}（${Math.round(item.confidence * 100)}%）`).join(' / ')}`]
+      if (data.champion) lines.push(`当前英雄：${data.champion.name}`)
+      if (data.evaluations?.length) {
+        lines.push('', '按当前英雄推荐：')
+        data.evaluations.forEach((item, index) => lines.push(`${index + 1}. ${fmtEval(item)}`))
+      }
+      lines.push('', await dataNote())
+      return lines.join('\n')
+    },
+  }
+
+  definitions.aram_refresh = {
+    name: 'aram_refresh',
+    description: 'Download a new portable ARAM: Mayhem dataset from a URL and atomically replace the local cache. '
+      + 'Only use when the user explicitly asks to refresh statistics or supplies a licensed data URL.',
+    parameters: objectSchema({
+      url: { type: 'string', description: 'Optional dataset JSON URL. Omit to use the configured stats_url.' },
+    }, []),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async args => {
+      const data = await post('/refresh', { url: args?.url || '' })
+      const meta = data.meta || {}
+      return `数据已更新：${meta.label || meta.patch || '--'}｜来源 ${meta.source || '--'}｜`
+        + `英雄 ${data.meta?.counts?.champions ?? '?'}｜海克斯 ${data.meta?.counts?.augments ?? '?'}\n`
+        + `${meta.license || '--'}；统计为部分对局样本。`
+    },
+  }
+
+  definitions.aram_overlay = {
+    name: 'aram_overlay',
+    description: 'Open, close or inspect the always-on-top desktop icon for the ARAM: Mayhem assistant. '
+      + 'The icon expands into champion, recommended augment and build views without opening the DSH page.',
+    parameters: objectSchema({
+      action: {
+        type: 'string',
+        enum: ['open', 'close', 'status'],
+        description: 'open shows the desktop icon; close exits it; status only reports whether it is running.',
+      },
+    }, []),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async args => {
+      const action = String(args?.action || 'open')
+      if (action === 'status') {
+        const data = await get('/overlay/status')
+        return data.running
+          ? `桌面图标正在运行（PID ${data.pid}）。`
+          : '桌面图标当前未运行。'
+      }
+      if (action === 'close') {
+        const data = await post('/overlay/stop', { persist: true })
+        return data.running ? '关闭请求已发送，但进程仍在运行。' : '桌面图标已关闭；自动启动开关已关闭。'
+      }
+      const data = await post('/overlay/start', { persist: true })
+      return data.running
+        ? `桌面图标已打开（PID ${data.pid}）。点击图标展开英雄/推荐海克斯/出装。`
+        : `桌面图标未启动：${data.note || '未知原因'}`
+    },
+  }
+
+  for (const definition of Object.values(definitions)) ctx.tools.register(definition)
+
+  ctx.effect(
+    () => ctx.webServer.register({
+      kind: 'prefix',
+      path: '/aram-api',
+      handler: proxy,
+    }),
+    'aram-mayhem: local service proxy',
+  )
+
+  ctx.systemPrompt.section({
+    name: 'aram-mayhem',
+    order: 210,
+    text: 'When the user asks about League of Legends ARAM: Mayhem (海克斯大乱斗) champions, augment choices, '
+      + 'win rates, builds or the current client state, use the aram_status / aram_champion / aram_augment_rank / '
+      + 'aram_build / aram_lcu tools instead of guessing. Use aram_scan only when a game is running and the user '
+      + 'asks about the cards currently on screen. State the patch and that the data is a partial sample; '
+      + 'when giving statistics, mention the source and its CC BY-NC 4.0 non-commercial license. '
+      + 'Never present correlation as causation. The plugin is read-only and must not automate picks or gameplay.',
+  })
+
+  // Start the local service and the screen-top icon in the background.
+  void ensure()
+    .then(() => {
+      if (cfg.overlay !== false) return post('/overlay/start', {})
+      return null
+    })
+    .catch(error => {
+      console.warn('[aram-mayhem] local service or overlay start failed:', error?.message || error)
+    })
+
+  ctx.effect(() => () => {
+    // The overlay is independent of this Host process; close it when the
+    // plugin is disabled/unloaded, then release the managed service child.
+    try {
+      void fetch(`${base}/overlay/stop`, { method: 'POST', signal: AbortSignal.timeout(1500) }).catch(() => {})
+    } catch { /* ignore */ }
+    if (child) {
+      try { child.kill() } catch { /* already gone */ }
+      child = null
+    }
+  })
+}

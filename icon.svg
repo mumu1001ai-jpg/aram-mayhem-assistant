@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ARAM Mayhem assistant">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#101D2E"/>
+      <stop offset="1" stop-color="#1C3045"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F0D79A"/>
+      <stop offset="1" stop-color="#B8862F"/>
+    </linearGradient>
+    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2F8C8C"/>
+      <stop offset="1" stop-color="#67D6C7"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="#334A63" stroke-width="1.5"/>
+  <path d="M32 8.5l16 9.2v18.6L32 45.5 16 36.3V17.7l16-9.2z" fill="none" stroke="url(#gold)" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M32 16l9.2 5.3v10.8L32 37.4l-9.2-5.3V21.3L32 16z" fill="url(#gold)" opacity="0.9"/>
+  <path d="M22 47.5c4 2.8 8 4.2 12 4.2s8-1.4 12-4.2" fill="none" stroke="url(#teal)" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="24" cy="50.5" r="2" fill="#67D6C7"/>
+  <circle cx="32" cy="53.5" r="2" fill="#67D6C7" opacity="0.7"/>
+  <circle cx="40" cy="50.5" r="2" fill="#67D6C7" opacity="0.45"/>
+</svg>

@@ -1,0 +1,23 @@
+[project]
+name = "aram-mayhem-assistant"
+version = "0.1.0"
+description = "英雄联盟海克斯大乱斗实时助手（LCU + 屏幕 OCR）"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+filterwarnings = [
+    "ignore::DeprecationWarning:websockets.*",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+# Desktop integrations intentionally catch broad OSError/Win32/OCR failures at
+# thread boundaries so one unavailable subsystem cannot take down the overlay.
+ignore = ["BLE001", "S110"]

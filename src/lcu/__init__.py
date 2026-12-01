@@ -1,0 +1,1 @@
+"""League Client (LCU) integration."""

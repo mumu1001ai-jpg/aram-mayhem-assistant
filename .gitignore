@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Runtime
+logs/
+data/cache/*.sqlite3*
+data/cache/overlay.pid
+data/cache/overlay.lock
+config/overlay_state.json
+config/overlay_pref.json
+data/raw/
+config/settings.local.json
+screenshots/
+dist/
+__pycache__/
+*.py[cod]
+*.tgz
+awesome-dsh-plugin/
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.png.tmp
+
+# Secrets
+.env
+lockfile

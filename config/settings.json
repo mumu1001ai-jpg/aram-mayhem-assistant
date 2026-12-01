@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "window": {
+    "x": null,
+    "y": null,
+    "width": 420,
+    "height": 680,
+    "min_width": 360,
+    "opacity": 0.97,
+    "always_on_top": true,
+    "mini": false,
+    "click_through": false
+  },
+  "hotkeys": {
+    "enabled": true,
+    "toggle_visible": "Ctrl+Shift+H",
+    "toggle_mini": "Ctrl+Shift+M",
+    "rescan_augments": "Ctrl+Shift+R",
+    "toggle_click_through": "Ctrl+Shift+L"
+  },
+  "lcu": {
+    "enabled": true,
+    "poll_interval": 1.0,
+    "use_websocket": true,
+    "reconnect_interval": 5.0,
+    "request_timeout": 3.0
+  },
+  "vision": {
+    "enabled": true,
+    "interval": 1.5,
+    "region": [
+      0.06,
+      0.12,
+      0.88,
+      0.76
+    ],
+    "ocr_min_confidence": 0.45,
+    "match_threshold": 0.72,
+    "min_matches": 2,
+    "cooldown": 8.0
+  },
+  "data": {
+    "seed_file": "data/seed_16.23.json",
+    "cache_file": "data/cache/stats.sqlite3",
+    "stats_url": "",
+    "auto_refresh": false,
+    "refresh_hours": 24.0
+  },
+  "ui": {
+    "language": "zh_CN",
+    "font_family": "Microsoft YaHei UI",
+    "exclude_from_capture": true
+  },
+  "demo": {
+    "enabled": false
+  }
+}

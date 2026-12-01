@@ -1,0 +1,1305 @@
+"""Always-on-top desktop icon for the DSH ARAM: Mayhem plugin.
+
+Collapsed: a 68 px hex icon. Click to expand into a compact overlay with
+champion, recommended augments and build data. The window is independent of
+the DSH page; it polls the local service at 127.0.0.1:8123.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import logging
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from PySide6.QtCore import QEvent, QLockFile, QPoint, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _enable_dpi_awareness() -> None:
+    """DPI-aware coordinates without importing the optional OCR/Pillow stack."""
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
+
+
+log = logging.getLogger("aram-overlay")
+
+TIER_COLORS = {"T0": "#D9B86C", "T1": "#5BD2C0", "T2": "#7FA6D9", "T3": "#8895A8"}
+TIER_BG = {"T0": "#2A2315", "T1": "#112924", "T2": "#152238", "T3": "#1B2330"}
+RARITY = {
+    "prismatic": {
+        "fill": "qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #5CE1E6, stop:0.5 #B388FF, stop:1 #FFD166)",
+        "color": "#1A1408",
+        "border": "#F0D79A",
+    },
+    "gold": {"fill": "#2A2315", "color": "#E8C77A", "border": "#C8AA6E"},
+    "silver": {"fill": "#202733", "color": "#D7DEE8", "border": "#AEBACB"},
+}
+COLORS = {
+    "bg": "#0A111D",
+    "surface": "#111C2C",
+    "surface2": "#17243A",
+    "border": "#263A55",
+    "text": "#E8F0FB",
+    "muted": "#8CA2BF",
+    "gold": "#D9B86C",
+    "gold2": "#F0D79A",
+    "teal": "#5BD2C0",
+    "red": "#FF7185",
+    "green": "#62D19A",
+}
+
+STYLE = f"""
+* {{
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+  color: {COLORS["text"]};
+}}
+QWidget#Root {{ background: transparent; }}
+QFrame#Shell {{
+  background: qlineargradient(x1:0,y1:0,x2:1,y2:1,
+    stop:0 #0D1727, stop:0.55 #0B1422, stop:1 #101B2C);
+  border: 1px solid #2A405E;
+  border-radius: 16px;
+}}
+QFrame#Card {{
+  background: #111C2C;
+  border: 1px solid #1E2F47;
+  border-radius: 11px;
+}}
+QFrame#Row {{
+  background: #101B2A;
+  border: 1px solid #1C2C43;
+  border-radius: 9px;
+}}
+QFrame#Row:hover {{
+  background: #142238;
+  border: 1px solid #2A4262;
+}}
+QLabel#Title {{ font-size: 16px; font-weight: 700; }}
+QLabel#Sub {{ font-size: 9px; color: {COLORS["muted"]}; }}
+QLabel#Muted {{ color: {COLORS["muted"]}; font-size: 10px; }}
+QLabel#HeroName {{ font-size: 18px; font-weight: 700; }}
+QLabel#HeroTitle {{ font-size: 10px; color: {COLORS["muted"]}; }}
+QLabel#BigRate {{ font-size: 24px; font-weight: 700; color: {COLORS["gold2"]}; }}
+QLabel#Section {{ font-size: 12px; font-weight: 700; }}
+QLabel#Toast {{
+  background: #1B2A40; border: 1px solid #3A567A; border-radius: 7px;
+  padding: 6px 9px; font-size: 10px;
+}}
+QPushButton#Tab {{
+  background: transparent; border: none;
+  border-bottom: 2px solid transparent;
+  color: {COLORS["muted"]}; padding: 7px 10px 6px; font-size: 12px;
+}}
+QPushButton#Tab:checked {{
+  color: {COLORS["gold2"]}; border-bottom: 2px solid {COLORS["gold"]};
+}}
+QPushButton#Icon {{
+  background: transparent; border: 1px solid transparent;
+  border-radius: 7px; color: {COLORS["muted"]}; font-size: 14px; font-weight: 700;
+}}
+QPushButton#Icon:hover {{ background: #1B2A40; border: 1px solid #2A405E; }}
+QPushButton#Gold {{
+  background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #D9B86C, stop:1 #E8CF96);
+  border: none; border-radius: 8px; color: #1B160A;
+  font-size: 11px; font-weight: 700; padding: 7px 12px;
+}}
+QPushButton#Ghost {{
+  background: #152236; border: 1px solid #2A405E; border-radius: 8px;
+  color: {COLORS["text"]}; font-size: 11px; padding: 6px 10px;
+}}
+QPushButton#Link {{
+  background: transparent; border: none; color: {COLORS["muted"]};
+  font-size: 10px; padding: 0; text-align: left;
+}}
+QLineEdit {{
+  background: #101B2A; border: 1px solid #2A405E; border-radius: 7px;
+  padding: 5px 8px; font-size: 11px; color: {COLORS["text"]};
+}}
+QCheckBox {{ font-size: 10px; color: {COLORS["muted"]}; spacing: 4px; }}
+QScrollArea {{ background: transparent; border: none; }}
+QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: #2B405D; min-height: 24px; border-radius: 3px; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+QToolTip {{
+  background: #152236; color: {COLORS["text"]}; border: 1px solid #345071;
+  padding: 4px 6px; font-size: 10px;
+}}
+"""
+
+
+def _pct(value: Any, digits: int = 1) -> str:
+    try:
+        return f"{float(value) * 100:.{digits}f}%"
+    except (TypeError, ValueError):
+        return "--"
+
+
+def _num(value: Any) -> str:
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return "--"
+
+
+def _clear(layout: QVBoxLayout) -> None:
+    while layout.count():
+        item = layout.takeAt(0)
+        if item is None:
+            continue
+        widget = item.widget()
+        if widget is not None:
+            widget.deleteLater()
+        child = item.layout()
+        if child is not None:
+            _clear(child)
+
+
+def _label(text: str, name: str = "Muted", *, wrap: bool = False, align: Any = None) -> QLabel:
+    label = QLabel(str(text))
+    label.setObjectName(name)
+    label.setWordWrap(wrap)
+    if align is not None:
+        label.setAlignment(align)
+    return label
+
+
+def _tier_badge(tier: str) -> QLabel:
+    color = TIER_COLORS.get(tier, TIER_COLORS["T2"])
+    bg = TIER_BG.get(tier, TIER_BG["T2"])
+    badge = QLabel(tier or "T2")
+    badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    badge.setFixedHeight(17)
+    badge.setStyleSheet(
+        f"background: {bg}; color: {color}; border: 1px solid {color}66; "
+        "border-radius: 4px; font-size: 9px; font-weight: 700; padding: 1px 4px;"
+    )
+    return badge
+
+
+def _chip(text: str, color: str | None = None) -> QLabel:
+    chip = QLabel(str(text))
+    color = color or COLORS["muted"]
+    chip.setStyleSheet(
+        f"background: {color}14; color: {color}; border: 1px solid {color}44; "
+        "border-radius: 4px; font-size: 9px; padding: 1px 5px;"
+    )
+    return chip
+
+
+def _rarity_badge(rarity: str, label: str) -> QLabel:
+    """In-game augment rarity accents: silver, gold, prismatic."""
+    theme = RARITY.get(str(rarity), RARITY["gold"])
+    badge = QLabel(label or str(rarity or "?"))
+    badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    badge.setStyleSheet(
+        f"background: {theme['fill']}; color: {theme['color']}; "
+        f"border: 1px solid {theme['border']}; border-radius: 4px; "
+        "font-size: 9px; font-weight: 700; padding: 1px 5px;"
+    )
+    return badge
+
+
+def _avatar(name: str, tier: str = "T2", size: int = 40) -> QLabel:
+    palette = ["#365E7A", "#64518F", "#8B6038", "#34736B", "#7D4E60"]
+    color = palette[sum(ord(ch) for ch in (name or "?")) % len(palette)]
+    label = QLabel((name or "?")[:1])
+    label.setFixedSize(size, size)
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    label.setStyleSheet(
+        f"background: {color}; color: white; border: 2px solid {TIER_COLORS.get(tier, '#7FA6D9')}; "
+        f"border-radius: {size // 2}px; font-size: {max(12, int(size * 0.38))}px; font-weight: 700;"
+    )
+    return label
+
+
+class DragHeader(QFrame):
+    def __init__(self, window: FloatingOverlay) -> None:
+        super().__init__()
+        self._window = window
+        self._origin: QPoint | None = None
+        self._window_origin: QPoint | None = None
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._origin = event.globalPosition().toPoint()
+            self._window_origin = self._window.pos()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._origin is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self._window.move(self._window_origin + event.globalPosition().toPoint() - self._origin)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._origin = None
+        self._window_origin = None
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._window.collapse()
+        super().mouseDoubleClickEvent(event)
+
+
+class IconWidget(QWidget):
+    clicked = Signal()
+
+    def __init__(self, overlay: FloatingOverlay) -> None:
+        super().__init__()
+        self._overlay = overlay
+        self._press: QPoint | None = None
+        self._origin: QPoint | None = None
+        self._moved = False
+        self.setFixedSize(68, 68)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("海斗助手 · 点击展开")
+
+    def set_status(self, connected: bool, phase: str = "") -> None:
+        self._connected = connected
+        self._phase = phase
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(5, 5, 58, 58)
+        path = QPainterPath()
+        cx, cy, radius = rect.center().x(), rect.center().y(), 27
+        for index in range(6):
+            angle = math.radians(60 * index - 30)
+            point = QPoint(int(cx + radius * math.cos(angle)), int(cy + radius * math.sin(angle)))
+            if index == 0:
+                path.moveTo(point)
+            else:
+                path.lineTo(point)
+        path.closeSubpath()
+        gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        gradient.setColorAt(0, QColor("#E9D39A"))
+        gradient.setColorAt(1, QColor("#A87A32"))
+        painter.setPen(QPen(QColor("#3A2D16"), 1.5))
+        painter.setBrush(gradient)
+        painter.drawPath(path)
+        painter.setPen(QColor("#1A1408"))
+        font = QFont(self.font())
+        font.setPixelSize(24)
+        font.setWeight(QFont.Weight.Bold)
+        painter.setFont(font)
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "海")
+        connected = getattr(self, "_connected", False)
+        painter.setPen(QPen(QColor("#0A111D"), 2))
+        painter.setBrush(QColor(COLORS["green"] if connected else COLORS["red"]))
+        painter.drawEllipse(QRectF(50, 50, 12, 12))
+        painter.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press = event.globalPosition().toPoint()
+            self._origin = self._overlay.pos()
+            self._moved = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._press is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            delta = event.globalPosition().toPoint() - self._press
+            if abs(delta.x()) + abs(delta.y()) > 3:
+                self._moved = True
+                self._overlay.move(self._origin + delta)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            if not self._moved:
+                self.clicked.emit()
+            self._press = None
+        super().mouseReleaseEvent(event)
+
+
+class BenchRow(QFrame):
+    clicked = Signal(int)
+
+    def __init__(self, summary: dict[str, Any], my: dict[str, Any] | None, active: bool) -> None:
+        super().__init__()
+        self._cid = int(summary["champion"]["id"])
+        self.setObjectName("Row")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if active:
+            self.setStyleSheet("QFrame#Row { border: 1px solid #D9B86C; background: #17243A; border-radius: 9px; }")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(7)
+        c = summary["champion"]
+        layout.addWidget(_avatar(c.get("name", ""), c.get("tier", "T2"), 30))
+        body = QVBoxLayout()
+        body.setSpacing(1)
+        title = QHBoxLayout()
+        title.setSpacing(4)
+        title.addWidget(_label(c.get("name", ""), "Section"))
+        title.addWidget(_tier_badge(c.get("tier", "T2")))
+        title.addStretch(1)
+        body.addLayout(title)
+        aug = (summary.get("top_augments") or [{}])[0].get("augment", {}).get("name")
+        body.addWidget(_label(f"首选 {aug}" if aug else "暂无英雄样本", "Muted"))
+        layout.addLayout(body, 1)
+        right = QVBoxLayout()
+        right.setSpacing(1)
+        rate = QLabel(c.get("win_rate_label", "--"))
+        rate.setStyleSheet("font-size: 13px; font-weight: 700;")
+        rate.setAlignment(Qt.AlignmentFlag.AlignRight)
+        right.addWidget(rate)
+        if my:
+            try:
+                delta = float(c.get("win_rate", 0)) - float(my["champion"].get("win_rate", 0))
+                text = f"{delta * 100:+.1f} vs 我的"
+                color = COLORS["green"] if delta >= 0 else COLORS["red"]
+            except (TypeError, ValueError):
+                text = "海斗胜率"
+                color = COLORS["muted"]
+        else:
+            text = "海斗胜率"
+            color = COLORS["muted"]
+        delta_label = QLabel(text)
+        delta_label.setStyleSheet(f"font-size: 9px; color: {color};")
+        delta_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        right.addWidget(delta_label)
+        layout.addLayout(right)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self._cid)
+        super().mouseReleaseEvent(event)
+
+
+class FloatingOverlay(QWidget):
+    def __init__(
+        self,
+        root: Path,
+        api: str,
+        *,
+        start_expanded: bool = False,
+        persist_pref: bool = False,
+    ) -> None:
+        super().__init__()
+        self.root = root
+        self.api_base = api.rstrip("/")
+        self.persist_pref = persist_pref
+        self.snap: dict[str, Any] | None = None
+        self.scan: dict[str, Any] | None = None
+        self.preview: dict[str, Any] | None = None
+        self.service_error = ""
+        self.scan_error = ""
+        self.tab = "champ"
+        self.expanded = False
+        self.scanning = False
+        self._expanded_at = 0.0
+        self._signature: Any = None
+        self._search_busy = False
+        self._state_path = root / "config" / "overlay_state.json"
+        self._pid_path = root / "data" / "cache" / "overlay.pid"
+        self._lock_path = root / "data" / "cache" / "overlay.lock"
+        self._state_path.parent.mkdir(parents=True, exist_ok=True)
+        self._pid_path.parent.mkdir(parents=True, exist_ok=True)
+        self.setWindowTitle("海斗助手")
+        self.setObjectName("Root")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setStyleSheet(STYLE)
+        self.setWindowIcon(_make_icon())
+        self._api = ApiClient(self.api_base, self)
+        self._api.snapshot_ready.connect(self._on_snapshot)
+        self._api.snapshot_failed.connect(self._on_snapshot_error)
+        self._api.scan_ready.connect(self._on_scan)
+        self._api.scan_failed.connect(self._on_scan_error)
+        self._api.champion_ready.connect(self._on_champion)
+        self._api.request_failed.connect(self._on_request_error)
+
+        self.stack = QStackedWidget()
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.stack.addWidget(self._build_icon_page())
+        self.stack.addWidget(self._build_panel_page())
+        outer.addWidget(self.stack)
+        self._restore_position()
+        self._apply_mode(False, start_expanded)
+        self._poll = QTimer(self)
+        self._poll.setInterval(2200)
+        self._poll.timeout.connect(self._api.get_snapshot)
+        self._poll.start()
+        # Some games (including League's borderless fullscreen window) are
+        # themselves WS_EX_TOPMOST and can end up above a Qt tool window when
+        # they regain focus. Re-assert topmost without activating our window.
+        self._top_timer = QTimer(self)
+        self._top_timer.setInterval(1200)
+        self._top_timer.timeout.connect(self._raise_topmost)
+        self._top_timer.start()
+        QTimer.singleShot(120, self._api.get_snapshot)
+        if start_expanded:
+            QTimer.singleShot(200, self.expand)
+
+    # ------------------------------------------------------------------- UI
+    def _build_icon_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("Root")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.icon = IconWidget(self)
+        self.icon.clicked.connect(self.expand)
+        layout.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignCenter)
+        return page
+
+    def _build_panel_page(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("Root")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.shell = QFrame()
+        self.shell.setObjectName("Shell")
+        shadow = QGraphicsDropShadowEffect(self.shell)
+        shadow.setBlurRadius(28)
+        shadow.setOffset(0, 5)
+        shadow.setColor(QColor(0, 0, 0, 150))
+        self.shell.setGraphicsEffect(shadow)
+        layout.addWidget(self.shell)
+        body = QVBoxLayout(self.shell)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        header = DragHeader(self)
+        header.setFixedHeight(48)
+        head = QHBoxLayout(header)
+        head.setContentsMargins(12, 6, 8, 4)
+        head.setSpacing(7)
+        mark = QLabel("海")
+        mark.setFixedSize(26, 26)
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setStyleSheet(
+            "background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #E9D39A, stop:1 #A87A32); "
+            "color: #1A1408; border-radius: 7px; font-weight: 700;"
+        )
+        head.addWidget(mark)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(0)
+        title = _label("海斗助手", "Title")
+        title_box.addWidget(title)
+        self.phase_label = _label("等待客户端", "Sub")
+        title_box.addWidget(self.phase_label)
+        head.addLayout(title_box)
+        head.addStretch(1)
+        self.collapse_btn = QPushButton("收起")
+        self.collapse_btn.setObjectName("Icon")
+        self.collapse_btn.setFixedSize(38, 24)
+        self.collapse_btn.setStyleSheet("font-size: 10px; font-weight: 600;")
+        self.collapse_btn.setToolTip("缩小为屏幕图标（Esc）")
+        self.collapse_btn.clicked.connect(self.collapse)
+        head.addWidget(self.collapse_btn)
+        close = QPushButton("✕")
+        close.setObjectName("Icon")
+        close.setFixedSize(24, 24)
+        close.setToolTip("退出")
+        close.clicked.connect(self.close)
+        head.addWidget(close)
+        for child in header.findChildren(QLabel):
+            child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        body.addWidget(header)
+
+        tabs = QFrame()
+        tab_layout = QHBoxLayout(tabs)
+        tab_layout.setContentsMargins(9, 0, 9, 0)
+        tab_layout.setSpacing(2)
+        self.tab_group = QButtonGroup(self)
+        self.tab_buttons: list[QPushButton] = []
+        for index, (key, text) in enumerate((("champ", "英雄"), ("augment", "推荐海克斯"), ("build", "出装"))):
+            button = QPushButton(text)
+            button.setObjectName("Tab")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda checked=False, k=key: self._select_tab(k))
+            self.tab_group.addButton(button, index)
+            self.tab_buttons.append(button)
+            tab_layout.addWidget(button)
+        tab_layout.addStretch(1)
+        body.addWidget(tabs)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.content = QWidget()
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(11, 8, 11, 8)
+        self.content_layout.setSpacing(8)
+        self.scroll.setWidget(self.content)
+        body.addWidget(self.scroll, 1)
+
+        self.footer = QLabel("")
+        self.footer.setObjectName("Muted")
+        self.footer.setContentsMargins(12, 4, 12, 8)
+        self.footer.setWordWrap(True)
+        body.addWidget(self.footer)
+        self._select_tab("champ")
+        return page
+
+    # --------------------------------------------------------------- window
+    def _apply_mode(self, expanded: bool, start_expanded: bool = False) -> None:
+        self.expanded = expanded
+        if expanded:
+            self._expanded_at = time.monotonic()
+            self.stack.setCurrentIndex(1)
+            self.setMinimumSize(350, 480)
+            self.setMaximumSize(500, 900)
+            self.resize(390, 620)
+            self._clamp_to_screen()
+            self._raise_topmost()
+            self._api.get_snapshot()
+            self._rebuild(force=True)
+        else:
+            self.stack.setCurrentIndex(0)
+            self.setMinimumSize(68, 68)
+            self.setMaximumSize(68, 68)
+            self.resize(68, 68)
+            self._snap_right()
+            self._raise_topmost()
+
+    def _snap_right(self) -> None:
+        """Collapsed icon always hugs the right edge, never the middle."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        margin = 14
+        top_offset = 96
+        x = area.right() - self.width() - margin
+        y = area.top() + top_offset
+        y = max(area.top() + margin, min(y, area.bottom() - self.height() - margin))
+        self.move(x, y)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._raise_topmost)
+
+    def _raise_topmost(self) -> None:
+        if os.name != "nt":
+            return
+        try:
+            hwnd = int(self.winId())
+            # HWND_TOPMOST + SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+            ctypes.windll.user32.SetWindowPos(
+                hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010
+            )
+        except (OSError, ValueError):
+            pass
+
+    def changeEvent(self, event):
+        # Clicking into the game (or any other app) should get the overlay out
+        # of the way: collapse to the 68 px icon automatically.
+        if (
+            event.type() == QEvent.Type.WindowDeactivate
+            and self.expanded
+            and time.monotonic() - self._expanded_at > 0.35
+        ):
+            QTimer.singleShot(80, self._collapse_if_inactive)
+        super().changeEvent(event)
+
+    def _collapse_if_inactive(self) -> None:
+        if self.expanded and not self.isActiveWindow():
+            self.collapse()
+
+    def expand(self) -> None:
+        if self.expanded:
+            return
+        self._apply_mode(True)
+        self.raise_()
+        self.activateWindow()
+
+    def collapse(self) -> None:
+        if not self.expanded:
+            return
+        self._apply_mode(False)
+        self._save_position()
+
+    def toggle(self) -> None:
+        self.collapse() if self.expanded else self.expand()
+
+    def _clamp_to_screen(self) -> None:
+        screen = QApplication.primaryScreen()
+        if not screen:
+            return
+        available = screen.availableGeometry()
+        x = max(available.left(), min(self.x(), available.right() - self.width()))
+        y = max(available.top(), min(self.y(), available.bottom() - self.height()))
+        self.move(x, y)
+
+    def _restore_position(self) -> None:
+        x = y = None
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                x, y = data.get("x"), data.get("y")
+        except (OSError, ValueError):
+            pass
+        screen = QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
+        if (
+            isinstance(x, int)
+            and isinstance(y, int)
+            and available is not None
+            and available.intersects(QRectF(x, y, 68, 68).toRect())
+        ):
+            self.move(max(available.left(), min(x, available.right() - 68)),
+                      max(available.top(), min(y, available.bottom() - 68)))
+            return
+        if available is not None:
+            self.move(available.right() - 90, available.top() + 26)
+        else:
+            self.move(80, 80)
+
+    def _save_position(self) -> None:
+        try:
+            self._state_path.write_text(
+                json.dumps({"x": self.x(), "y": self.y()}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def closeEvent(self, event):
+        self._save_position()
+        self._poll.stop()
+        if self.persist_pref:
+            try:
+                pref = self.root / "config" / "overlay_pref.json"
+                pref.parent.mkdir(parents=True, exist_ok=True)
+                pref.write_text(json.dumps({"enabled": False}, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+        try:
+            self._pid_path.unlink()
+        except OSError:
+            pass
+        event.accept()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.expanded:
+            self.collapse()
+        else:
+            super().keyPressEvent(event)
+
+    # ---------------------------------------------------------------- events
+    def _on_snapshot(self, data: dict[str, Any]) -> None:
+        self.snap = data
+        self.service_error = ""
+        lcu = data.get("lcu") or {}
+        self.icon.set_status(bool(lcu.get("connected")), str(lcu.get("phase", "")))
+        phase = {
+            "ChampSelect": "选人阶段", "InProgress": "对局中", "Reconnect": "重连中",
+            "Lobby": "大厅", "None": "空闲", "Disconnected": "等待客户端",
+        }.get(str(lcu.get("phase") or "Disconnected"), str(lcu.get("phase") or ""))
+        self.phase_label.setText(
+            f"{lcu.get('summoner') or 'LCU'} · {phase}" if lcu.get("connected") else "等待英雄联盟客户端"
+        )
+        self._refresh_preview()
+        self._rebuild()
+
+    def _on_snapshot_error(self, message: str) -> None:
+        self.service_error = message
+        self.icon.set_status(False)
+        self.phase_label.setText("本地服务未连接")
+        self._rebuild(force=True)
+
+    def _on_scan(self, data: dict[str, Any]) -> None:
+        self.scanning = False
+        self._rebuild(force=True)
+        if not data.get("ok"):
+            self.scan_error = str(data.get("error") or "识别失败")
+            self.scan = None
+        else:
+            self.scan = data
+            self.scan_error = ""
+        self._rebuild(force=True)
+
+    def _on_scan_error(self, message: str) -> None:
+        self.scanning = False
+        self.scan_error = message
+        self._rebuild(force=True)
+
+    def _on_champion(self, data: dict[str, Any]) -> None:
+        self._search_busy = False
+        self.preview = data.get("summary")
+        self.tab = "champ"
+        self._select_tab("champ")
+        self._rebuild(force=True)
+
+    def _on_request_error(self, message: str) -> None:
+        self._search_busy = False
+        self.scan_error = message
+        self._rebuild(force=True)
+
+    def _refresh_preview(self) -> None:
+        if not self.preview:
+            return
+        cid = self.preview.get("champion", {}).get("id")
+        for summary in (self.snap or {}).get("bench", []):
+            if summary.get("champion", {}).get("id") == cid:
+                self.preview = summary
+                return
+        if (self.snap or {}).get("my_champion", {}).get("champion", {}).get("id") == cid:
+            self.preview = (self.snap or {}).get("my_champion")
+            return
+
+    def _active(self) -> dict[str, Any] | None:
+        return self.preview or (self.snap or {}).get("my_champion")
+
+    def _signature_now(self) -> Any:
+        snap = self.snap or {}
+        lcu = snap.get("lcu") or {}
+        my = snap.get("my_champion") or {}
+        return (
+            self.expanded,
+            self.tab,
+            self.service_error,
+            self.scan_error,
+            self.scan.get("at") if self.scan else None,
+            self.scanning,
+            lcu.get("connected"),
+            lcu.get("phase"),
+            (my.get("champion") or {}).get("id"),
+            tuple(item.get("champion", {}).get("id") for item in snap.get("bench", [])),
+            (self.preview or {}).get("champion", {}).get("id"),
+            (snap.get("meta") or {}).get("patch"),
+        )
+
+    def _select_tab(self, key: str) -> None:
+        self.tab = key
+        for button, (tab_key, _) in zip(self.tab_buttons, (("champ", ""), ("augment", ""), ("build", ""))):
+            button.setChecked(tab_key == key)
+        self._rebuild(force=True)
+
+    def _rebuild(self, force: bool = False) -> None:
+        if not self.expanded:
+            return
+        signature = self._signature_now()
+        if not force and signature == self._signature:
+            return
+        self._signature = signature
+        _clear(self.content_layout)
+        if self.service_error:
+            self._service_error_view()
+        elif self.snap is None:
+            self.content_layout.addWidget(_label("正在连接本地服务…", "Muted", wrap=True))
+        elif self.tab == "champ":
+            self._champ_view()
+        elif self.tab == "augment":
+            self._augment_view()
+        else:
+            self._build_view()
+        meta = (self.snap or {}).get("meta") or {}
+        self.footer.setText(
+            f"{meta.get('patch', '--')} · {meta.get('source', '--')} · {meta.get('license', '--')}"
+            + ("  ·  桌面图标" if self.expanded else "")
+        )
+        self.content_layout.addStretch(1)
+
+    def _service_error_view(self) -> None:
+        card = QFrame()
+        card.setObjectName("Card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 14, 12, 14)
+        layout.setSpacing(6)
+        layout.addWidget(_label("本地服务未连接", "Section", align=Qt.AlignmentFlag.AlignCenter))
+        layout.addWidget(_label(self.service_error, "Muted", wrap=True, align=Qt.AlignmentFlag.AlignCenter))
+        button = QPushButton("重试")
+        button.setObjectName("Ghost")
+        button.clicked.connect(self._api.get_snapshot)
+        layout.addWidget(button, 0, Qt.AlignmentFlag.AlignCenter)
+        self.content_layout.addWidget(card)
+
+    def _champ_view(self) -> None:
+        snap = self.snap or {}
+        my = snap.get("my_champion")
+        active = self._active()
+        if active:
+            self.content_layout.addWidget(self._hero_card(active, bool(self.preview)))
+        else:
+            empty = QFrame()
+            empty.setObjectName("Card")
+            layout = QVBoxLayout(empty)
+            layout.setContentsMargins(12, 16, 12, 16)
+            layout.addWidget(_label("等待英雄", "Section", align=Qt.AlignmentFlag.AlignCenter))
+            layout.addWidget(_label("连接客户端后自动读取你的英雄；也可以搜索英雄名或 ID。", "Muted", wrap=True, align=Qt.AlignmentFlag.AlignCenter))
+            self.content_layout.addWidget(empty)
+
+        search = QHBoxLayout()
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("搜索英雄，如 亚索 / 157")
+        self.search_input.returnPressed.connect(self._search_champion)
+        search.addWidget(self.search_input, 1)
+        button = QPushButton("查询")
+        button.setObjectName("Ghost")
+        button.clicked.connect(self._search_champion)
+        search.addWidget(button)
+        self.content_layout.addLayout(search)
+
+        bench = snap.get("bench") or []
+        if bench:
+            self.content_layout.addWidget(_label(f"备战席 · {len(bench)} 位", "Section"))
+            for item in bench:
+                row = BenchRow(item, my, bool(self.preview and self.preview.get("champion", {}).get("id") == item.get("champion", {}).get("id")))
+                row.clicked.connect(self._preview_bench)
+                self.content_layout.addWidget(row)
+        else:
+            self.content_layout.addWidget(_label("暂无备战席数据；进入海克斯大乱斗选人阶段后显示。", "Muted", wrap=True))
+        self.content_layout.addWidget(_label("统计为部分对局样本，相关不等于因果。", "Muted", wrap=True))
+
+    def _hero_card(self, summary: dict[str, Any], preview: bool) -> QFrame:
+        card = QFrame()
+        card.setObjectName("Card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(11, 10, 11, 10)
+        layout.setSpacing(7)
+        c = summary["champion"]
+        top = QHBoxLayout()
+        top.setSpacing(9)
+        top.addWidget(_avatar(c.get("name", ""), c.get("tier", "T2"), 44))
+        info = QVBoxLayout()
+        info.setSpacing(1)
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        row.addWidget(_label(c.get("name", ""), "HeroName"))
+        row.addWidget(_tier_badge(c.get("tier", "T2")))
+        row.addStretch(1)
+        info.addLayout(row)
+        info.addWidget(_label(f"{c.get('title', '')} · {summary.get('style_label', '均衡强化')}", "HeroTitle"))
+        if preview:
+            btn = QPushButton("返回我的英雄")
+            btn.setObjectName("Link")
+            btn.clicked.connect(self._reset_preview)
+            info.addWidget(btn)
+        top.addLayout(info, 1)
+        rate = QVBoxLayout()
+        rate.setSpacing(0)
+        value = QLabel(c.get("win_rate_label", "--"))
+        value.setObjectName("BigRate")
+        value.setAlignment(Qt.AlignmentFlag.AlignRight)
+        rate.addWidget(value)
+        rank = QLabel(f"第 {c.get('rank', '--')} 名")
+        rank.setObjectName("Muted")
+        rank.setAlignment(Qt.AlignmentFlag.AlignRight)
+        rate.addWidget(rank)
+        top.addLayout(rate)
+        layout.addLayout(top)
+        metrics = QHBoxLayout()
+        metrics.setSpacing(12)
+        for text, label in (
+            (c.get("pick_rate_label", "--"), "选取率"),
+            (_num(c.get("games")), "样本"),
+            (c.get("tier", "--"), "评级"),
+        ):
+            box = QVBoxLayout()
+            box.setSpacing(0)
+            v = QLabel(str(text))
+            v.setStyleSheet("font-size: 12px; font-weight: 700;")
+            box.addWidget(v)
+            box.addWidget(_label(label, "Muted"))
+            metrics.addLayout(box)
+        metrics.addStretch(1)
+        layout.addLayout(metrics)
+        return card
+
+    def _augment_view(self) -> None:
+        active = self._active()
+        if not active:
+            self.content_layout.addWidget(_label("先选择英雄，再查看推荐海克斯。", "Muted", wrap=True))
+            return
+        c = active["champion"]
+        header = QFrame()
+        header.setObjectName("Card")
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(9, 7, 9, 7)
+        layout.setSpacing(7)
+        layout.addWidget(_avatar(c.get("name", ""), c.get("tier", "T2"), 30))
+        info = QVBoxLayout()
+        info.setSpacing(1)
+        info.addWidget(_label(c.get("name", ""), "Section"))
+        info.addWidget(_label(f"当前英雄 · 胜率 {c.get('win_rate_label', '--')} · {c.get('tier', '--')}", "Muted"))
+        layout.addLayout(info, 1)
+        button = QPushButton("扫描当前海克斯")
+        button.setObjectName("Gold")
+        button.setEnabled(not self.scanning)
+        button.clicked.connect(self._scan)
+        layout.addWidget(button)
+        self.content_layout.addWidget(header)
+        if self.scan_error:
+            self.content_layout.addWidget(_label(self.scan_error, "Muted", wrap=True))
+        if self.scanning:
+            self.content_layout.addWidget(_label("正在识别游戏窗口中的卡片…", "Muted", wrap=True))
+        if self.scan and self.scan.get("evaluations"):
+            self.content_layout.addWidget(_label("本局识别", "Section"))
+            for item in self.scan["evaluations"]:
+                self.content_layout.addWidget(self._augment_card(item))
+        recommendations = active.get("top_augments") or []
+        self.content_layout.addWidget(_label(f"版本推荐 · {len(recommendations)} 个", "Section"))
+        for item in recommendations:
+            self.content_layout.addWidget(self._augment_card(item))
+        if not recommendations:
+            self.content_layout.addWidget(_label("该英雄暂无足够样本。", "Muted", wrap=True))
+        self.content_layout.addWidget(_label("推荐分 = 英雄专属胜率（向全服收缩）+ 全服强度；低样本会被压低。", "Muted", wrap=True))
+
+    def _augment_card(self, item: dict[str, Any]) -> QFrame:
+        card = QFrame()
+        card.setObjectName("Card")
+        best = bool(item.get("is_best"))
+        if best:
+            card.setStyleSheet("QFrame#Card { border: 1px solid #D9B86C; background: #1A1F2B; border-radius: 10px; }")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(9, 7, 9, 7)
+        layout.setSpacing(4)
+        c = item.get("augment") or {}
+        top = QHBoxLayout()
+        top.setSpacing(5)
+        rank = QLabel(str(item.get("rank", "")))
+        rank.setFixedSize(20, 20)
+        rank.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        rank.setStyleSheet(
+            f"background: {TIER_BG.get(item.get('tier', 'T2'), '#152238')}; "
+            f"color: {TIER_COLORS.get(item.get('tier', 'T2'), '#7FA6D9')}; "
+            "border-radius: 10px; font-size: 9px; font-weight: 700;"
+        )
+        top.addWidget(rank)
+        top.addWidget(_label(c.get("name", ""), "Section"))
+        top.addWidget(_rarity_badge(c.get("rarity", "gold"), c.get("rarity_label", "")))
+        top.addWidget(_tier_badge(item.get("tier", "T2")))
+        top.addStretch(1)
+        score = QLabel(str(round(float(item.get("score", 0)))))
+        score.setStyleSheet("font-size: 17px; font-weight: 700; color: #F0D79A;")
+        top.addWidget(score)
+        layout.addLayout(top)
+        metrics = QHBoxLayout()
+        metrics.setSpacing(8)
+        metrics.addWidget(_label(f"胜率 {item.get('win_rate_label', '--')}", "Muted"))
+        delta = item.get("delta", 0)
+        try:
+            delta_color = COLORS["green"] if float(delta) >= 0 else COLORS["red"]
+        except (TypeError, ValueError):
+            delta_color = COLORS["muted"]
+        d = QLabel(f"差值 {item.get('delta_label', '--')}pp")
+        d.setStyleSheet(f"font-size: 9px; color: {delta_color};")
+        metrics.addWidget(d)
+        metrics.addWidget(_label(f"选取 {item.get('pick_rate_label', '--')}", "Muted"))
+        metrics.addWidget(_label(f"样本 {_num(item.get('games'))}", "Muted"))
+        metrics.addStretch(1)
+        layout.addLayout(metrics)
+        tags = item.get("tags") or []
+        if tags:
+            tag_row = QHBoxLayout()
+            tag_row.setSpacing(3)
+            for tag in tags[:4]:
+                tag_row.addWidget(_chip(str(tag), COLORS["gold2"] if "首选" in str(tag) else COLORS["muted"]))
+            tag_row.addStretch(1)
+            layout.addLayout(tag_row)
+        return card
+
+    def _build_view(self) -> None:
+        active = self._active()
+        if not active:
+            self.content_layout.addWidget(_label("先选择英雄，再查看出装。", "Muted", wrap=True))
+            return
+        c = active["champion"]
+        build = active.get("build")
+        if not build:
+            self.content_layout.addWidget(_label(f"{c.get('name', '')} 暂无出装数据。", "Muted", wrap=True))
+            return
+        self.content_layout.addWidget(_label(f"{c.get('name', '')} · {c.get('tier', '')} · {c.get('win_rate_label', '')}", "Section"))
+        self._item_section("出门装", build.get("starting_items") or [])
+        self.content_layout.addWidget(_label("核心三件套", "Section"))
+        for index, core in enumerate(build.get("core_builds") or [], 1):
+            card = QFrame()
+            card.setObjectName("Card")
+            layout = QVBoxLayout(card)
+            layout.setContentsMargins(8, 6, 8, 6)
+            layout.setSpacing(3)
+            head = QHBoxLayout()
+            head.addWidget(_label("首选" if index == 1 else f"方案 {index}", "Section"))
+            head.addStretch(1)
+            head.addWidget(_label(f"{core.get('win_rate_label', '--')} 胜率", "Muted"))
+            head.addWidget(_label(f"{_num(core.get('games'))} 局", "Muted"))
+            layout.addLayout(head)
+            names = " → ".join(item.get("name", "") for item in core.get("items") or [])
+            layout.addWidget(_label(names, "HeroTitle", wrap=True))
+            self.content_layout.addWidget(card)
+        self._item_section("鞋子", build.get("boots") or [])
+        if build.get("spells"):
+            self.content_layout.addWidget(_label("召唤师技能： " + " + ".join(build.get("spells") or []), "Muted", wrap=True))
+        destiny = build.get("destiny")
+        self.content_layout.addWidget(_label("命运之武器", "Section"))
+        if destiny:
+            names = " / ".join(item.get("name", "") for item in destiny.get("items") or [])
+            self.content_layout.addWidget(_label(f"{names} · {destiny.get('win_rate_label', '--')} · {_num(destiny.get('games'))} 局", "Muted", wrap=True))
+        else:
+            self.content_layout.addWidget(_label("暂无达标样本", "Muted"))
+        skill = " → ".join(build.get("skill_priority") or []) or "暂无"
+        self.content_layout.addWidget(_label(f"加点：{skill}（通用模板）", "Muted", wrap=True))
+        if build.get("notes"):
+            self.content_layout.addWidget(_label(build["notes"], "Muted", wrap=True))
+
+    def _item_section(self, title: str, items: list[dict[str, Any]]) -> None:
+        self.content_layout.addWidget(_label(title, "Section"))
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        for item in items:
+            chip = _chip(item.get("name", ""), COLORS["teal"])
+            chip.setToolTip(item.get("name", ""))
+            row.addWidget(chip)
+        row.addStretch(1)
+        self.content_layout.addLayout(row)
+
+    # --------------------------------------------------------------- actions
+    def _scan(self) -> None:
+        if self.scanning:
+            return
+        active = self._active()
+        champion = (active or {}).get("champion", {}).get("id")
+        if not champion:
+            my = (self.snap or {}).get("my_champion") or {}
+            champion = my.get("champion", {}).get("id")
+        self.scanning = True
+        self.scan_error = ""
+        self._rebuild(force=True)
+        self._api.scan(champion)
+
+    def _search_champion(self) -> None:
+        if self._search_busy:
+            return
+        query = self.search_input.text().strip() if hasattr(self, "search_input") else ""
+        if not query:
+            return
+        self._search_busy = True
+        self.scan_error = ""
+        self._api.get_champion(query)
+
+    def _preview_bench(self, champion_id: int) -> None:
+        for item in (self.snap or {}).get("bench", []):
+            if int(item.get("champion", {}).get("id", 0)) == int(champion_id):
+                self.preview = item
+                self._rebuild(force=True)
+                return
+
+    def _reset_preview(self) -> None:
+        self.preview = None
+        self._rebuild(force=True)
+
+
+class ApiClient(QWidget):
+    """Network helper; QWidget gives the signals an object in the GUI thread."""
+
+    snapshot_ready = Signal(dict)
+    snapshot_failed = Signal(str)
+    scan_ready = Signal(dict)
+    scan_failed = Signal(str)
+    champion_ready = Signal(dict)
+    request_failed = Signal(str)
+
+    def __init__(self, base: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.base = base
+        self.manager = QNetworkAccessManager(self)
+        self._snapshot_pending = False
+        self._scan_pending = False
+
+    def _request(self, path: str, method: str = "get", body: dict[str, Any] | None = None) -> QNetworkReply:
+        request = QNetworkRequest(QUrl(self.base + path))
+        request.setTransferTimeout(4000 if path != "/scan" else 180000)
+        if method == "get":
+            return self.manager.get(request)
+        request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, "application/json")
+        return self.manager.post(request, json.dumps(body or {}).encode("utf-8"))
+
+    def get_snapshot(self) -> None:
+        if self._snapshot_pending:
+            return
+        self._snapshot_pending = True
+        reply = self._request("/snapshot")
+        reply.finished.connect(lambda: self._snapshot_done(reply))
+
+    def _snapshot_done(self, reply: QNetworkReply) -> None:
+        self._snapshot_pending = False
+        try:
+            data = json.loads(bytes(reply.readAll()).decode("utf-8") or "{}")
+            if reply.error() != QNetworkReply.NetworkError.NoError and not data:
+                raise RuntimeError(reply.errorString() or "服务不可达")
+            self.snapshot_ready.emit(data)
+        except Exception as exc:
+            self.snapshot_failed.emit(str(exc))
+        finally:
+            reply.deleteLater()
+
+    def scan(self, champion_id: int | None) -> None:
+        if self._scan_pending:
+            return
+        self._scan_pending = True
+        reply = self._request("/scan", "post", {"champion": champion_id})
+        reply.finished.connect(lambda: self._scan_done(reply))
+
+    def _scan_done(self, reply: QNetworkReply) -> None:
+        self._scan_pending = False
+        try:
+            data = json.loads(bytes(reply.readAll()).decode("utf-8") or "{}")
+            if reply.error() != QNetworkReply.NetworkError.NoError and not data:
+                raise RuntimeError(reply.errorString() or "扫描请求失败")
+            self.scan_ready.emit(data)
+        except Exception as exc:
+            self.scan_failed.emit(str(exc))
+        finally:
+            reply.deleteLater()
+
+    def get_champion(self, query: str) -> None:
+        reply = self._request(f"/champion?champion={quote(str(query))}&top=5")
+        reply.finished.connect(lambda: self._champion_done(reply))
+
+    def _champion_done(self, reply: QNetworkReply) -> None:
+        try:
+            data = json.loads(bytes(reply.readAll()).decode("utf-8") or "{}")
+            if not data.get("ok"):
+                raise RuntimeError(data.get("error") or reply.errorString() or "未找到英雄")
+            self.champion_ready.emit(data)
+        except Exception as exc:
+            self.request_failed.emit(str(exc))
+        finally:
+            reply.deleteLater()
+
+
+def _make_icon() -> QIcon:
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    path = QPainterPath()
+    cx, cy, radius = 32, 32, 26
+    for index in range(6):
+        angle = math.radians(60 * index - 30)
+        point = QPoint(int(cx + radius * math.cos(angle)), int(cy + radius * math.sin(angle)))
+        path.moveTo(point) if index == 0 else path.lineTo(point)
+    path.closeSubpath()
+    gradient = QLinearGradient(4, 4, 60, 60)
+    gradient.setColorAt(0, QColor("#E9D39A"))
+    gradient.setColorAt(1, QColor("#A87A32"))
+    painter.setPen(QPen(QColor("#3A2D16"), 2))
+    painter.setBrush(gradient)
+    painter.drawPath(path)
+    painter.setPen(QColor("#1A1408"))
+    painter.setFont(QFont("Microsoft YaHei UI", 20, QFont.Weight.Bold))
+    painter.drawText(QRectF(0, 0, 64, 64), Qt.AlignmentFlag.AlignCenter, "海")
+    painter.end()
+    return QIcon(pixmap)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="ARAM: Mayhem desktop floating icon")
+    parser.add_argument("--root", default=str(ROOT))
+    parser.add_argument("--api", default="http://127.0.0.1:8123")
+    parser.add_argument("--pid-file", default="")
+    parser.add_argument("--expanded", action="store_true")
+    parser.add_argument("--tab", choices=("champ", "augment", "build"), default="champ")
+    parser.add_argument("--screenshot", default="")
+    parser.add_argument("--quit-after", type=float, default=0.0)
+    args = parser.parse_args(argv)
+    root = Path(args.root).resolve()
+    root.joinpath("logs").mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        handlers=[logging.FileHandler(root / "logs" / "overlay.log", encoding="utf-8")],
+    )
+    _enable_dpi_awareness()
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)
+    (root / "data" / "cache").mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(root / "data" / "cache" / "overlay.lock"))
+    lock.setStaleLockTime(30_000)
+    if not lock.tryLock(100):
+        log.info("another overlay instance is already running")
+        return 0
+    pid_path = Path(args.pid_file) if args.pid_file else root / "data" / "cache" / "overlay.pid"
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.write_text(str(os.getpid()), encoding="utf-8")
+    overlay = FloatingOverlay(
+        root,
+        args.api,
+        start_expanded=args.expanded,
+        persist_pref=bool(args.pid_file),
+    )
+    overlay.show()
+    if args.tab != "champ":
+        QTimer.singleShot(300, lambda: overlay._select_tab(args.tab))
+    if args.screenshot:
+        def capture() -> None:
+            path = Path(args.screenshot)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            overlay.grab().save(str(path))
+            log.info("screenshot saved to %s", path)
+        QTimer.singleShot(1800, capture)
+    if args.quit_after:
+        QTimer.singleShot(int(args.quit_after * 1000), overlay.close)
+    try:
+        result = app.exec()
+    finally:
+        try:
+            pid_path.unlink()
+        except OSError:
+            pass
+        lock.unlock()
+    return int(result)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

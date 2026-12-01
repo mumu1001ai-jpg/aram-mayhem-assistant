@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+tests/
+screenshots/
+logs/
+dist/
+data/cache/*.sqlite3*
+data/cache/*.sqlite3-*
+data/cache/overlay.pid
+data/cache/overlay.lock
+config/overlay_state.json
+config/overlay_pref.json
+*.tgz

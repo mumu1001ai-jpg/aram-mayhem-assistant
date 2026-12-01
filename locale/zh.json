@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "海斗助手",
+    "description": "启动后自动出现屏幕置顶小图标，点击展开查看《英雄联盟》海克斯大乱斗的英雄、推荐海克斯和出装；同时提供 DSH 页面与 aram_* 工具。首次使用需安装 requirements-dsh.txt 中的 Python 依赖。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

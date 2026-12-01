@@ -1,0 +1,287 @@
+"""Immutable records exchanged between the data layer and the UI."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+
+TIER_ORDER = ("T0", "T1", "T2", "T3")
+TIER_LABELS = {
+    "T0": "T0 版本顶尖",
+    "T1": "T1 强势",
+    "T2": "T2 均衡",
+    "T3": "T3 偏弱",
+}
+RARITY_LABELS = {
+    "silver": "白银",
+    "gold": "黄金",
+    "prismatic": "棱彩",
+    "kSilver": "白银",
+    "kGold": "黄金",
+    "kPrismatic": "棱彩",
+}
+RARITY_ORDER = {"silver": 0, "gold": 1, "prismatic": 2, "kSilver": 0, "kGold": 1, "kPrismatic": 2}
+
+
+def _pct(value: float | None, digits: int = 1) -> str:
+    if value is None:
+        return "--"
+    return f"{value * 100:.{digits}f}%"
+
+
+@dataclass(frozen=True)
+class DatasetMeta:
+    patch: str = "未知"
+    label: str = ""
+    source: str = ""
+    source_url: str = ""
+    license: str = ""
+    updated_at: str = ""
+    matches: int = 0
+    player_games: int = 0
+    regions: tuple[str, ...] = ()
+    notes: str = ""
+    is_demo: bool = False
+    schema_version: int = 2
+
+    @property
+    def player_games_safe(self) -> int:
+        return self.player_games or max(1, self.matches * 10)
+
+    @property
+    def updated_label(self) -> str:
+        if not self.updated_at:
+            return "未知"
+        text = self.updated_at.replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(text)
+            return parsed.strftime("%Y-%m-%d")
+        except ValueError:
+            return self.updated_at[:10]
+
+    @property
+    def badge(self) -> str:
+        bits = [f"{self.patch}"]
+        if self.source:
+            bits.append(self.source)
+        return " · ".join(bits)
+
+
+@dataclass(frozen=True)
+class Champion:
+    id: int
+    name: str
+    title: str = ""
+    alias: str = ""
+    tags: tuple[str, ...] = ()
+    win_rate: float = 0.0
+    pick_rate: float = 0.0
+    games: int = 0
+    wins: int = 0
+    rank: int = 0
+    tier: str = "T2"
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.title} {self.name}".strip()
+
+    @property
+    def short_name(self) -> str:
+        return self.name or self.alias or str(self.id)
+
+    @property
+    def win_rate_label(self) -> str:
+        return _pct(self.win_rate)
+
+    @property
+    def pick_rate_label(self) -> str:
+        return _pct(self.pick_rate, 2)
+
+    @property
+    def primary_tag(self) -> str:
+        return self.tags[0] if self.tags else ""
+
+
+@dataclass(frozen=True)
+class Augment:
+    id: int
+    name: str
+    rarity: str = "gold"
+    description: str = ""
+    tags: tuple[str, ...] = ()
+    win_rate: float = 0.0
+    pick_rate: float = 0.0
+    games: int = 0
+    wins: int = 0
+    tier: str = "T2"
+
+    @property
+    def rarity_label(self) -> str:
+        return RARITY_LABELS.get(self.rarity, self.rarity or "未知")
+
+    @property
+    def rarity_rank(self) -> int:
+        return RARITY_ORDER.get(self.rarity, 1)
+
+    @property
+    def win_rate_label(self) -> str:
+        return _pct(self.win_rate)
+
+    @property
+    def pick_rate_label(self) -> str:
+        return _pct(self.pick_rate, 2)
+
+
+@dataclass(frozen=True)
+class ChampionAugment:
+    champion_id: int
+    augment_id: int
+    games: int = 0
+    wins: int = 0
+    win_rate: float = 0.0
+    low_sample: bool = False
+
+
+@dataclass(frozen=True)
+class ItemRef:
+    id: str
+    name: str = ""
+    total: int = 0
+    types: tuple[str, ...] = ()
+
+    @property
+    def short_name(self) -> str:
+        return self.name or self.id
+
+
+@dataclass(frozen=True)
+class CoreBuild:
+    items: tuple[ItemRef, ...] = ()
+    games: int = 0
+    win_rate: float = 0.0
+    pick_rate: float | None = None
+
+    @property
+    def item_names(self) -> str:
+        return " → ".join(item.short_name for item in self.items)
+
+
+@dataclass(frozen=True)
+class DestinyBuild:
+    items: tuple[ItemRef, ...] = ()
+    games: int = 0
+    win_rate: float = 0.0
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class ChampionBuild:
+    champion_id: int
+    starting_items: tuple[ItemRef, ...] = ()
+    core_builds: tuple[CoreBuild, ...] = ()
+    boots: tuple[ItemRef, ...] = ()
+    skill_priority: tuple[str, ...] = ()
+    skill_note: str = ""
+    spells: tuple[str, ...] = ()
+    destiny: DestinyBuild | None = None
+    notes: str = ""
+
+
+@dataclass(frozen=True)
+class AugmentEvaluation:
+    augment: Augment
+    champion_stats: ChampionAugment | None
+    adjusted_win_rate: float
+    delta: float
+    pick_rate: float
+    score: float
+    tier: str = "T2"
+    tags: tuple[str, ...] = ()
+    rank: int = 0
+    is_best: bool = False
+
+    @property
+    def win_rate_label(self) -> str:
+        return _pct(self.adjusted_win_rate)
+
+    @property
+    def delta_label(self) -> str:
+        if abs(self.delta) < 0.0005:
+            return "±0.0"
+        return f"{self.delta * 100:+.1f}"
+
+    @property
+    def pick_rate_label(self) -> str:
+        return _pct(self.pick_rate, 1)
+
+    @property
+    def games(self) -> int:
+        return self.champion_stats.games if self.champion_stats else self.augment.games
+
+    @property
+    def low_sample(self) -> bool:
+        return bool(self.champion_stats and self.champion_stats.low_sample) or self.games < 1000
+
+
+@dataclass(frozen=True)
+class ChampionSummary:
+    champion: Champion
+    top_augments: tuple[AugmentEvaluation, ...] = ()
+    build: ChampionBuild | None = None
+    style_label: str = ""
+
+    @property
+    def tier_label(self) -> str:
+        return TIER_LABELS.get(self.champion.tier, self.champion.tier)
+
+
+@dataclass
+class ChampSelectState:
+    my_champion_id: int = 0
+    bench_champion_ids: tuple[int, ...] = ()
+    local_cell_id: int = -1
+    phase: str = ""
+    queue_id: int | None = None
+    queue_name: str = ""
+    game_mode: str = ""
+    is_aram: bool = True
+    is_mayhem: bool = True
+    mode_label: str = "海克斯大乱斗"
+    updated_at: float = 0.0
+
+    @property
+    def my_champion(self) -> int:
+        return self.my_champion_id
+
+
+@dataclass(frozen=True)
+class OCRLine:
+    text: str
+    confidence: float = 0.0
+    box: tuple[tuple[float, float], ...] = field(default_factory=tuple)
+
+    @property
+    def center_x(self) -> float:
+        if not self.box:
+            return 0.0
+        return sum(point[0] for point in self.box) / len(self.box)
+
+    @property
+    def center_y(self) -> float:
+        if not self.box:
+            return 0.0
+        return sum(point[1] for point in self.box) / len(self.box)
+
+
+@dataclass(frozen=True)
+class AugmentMatch:
+    augment: Augment
+    raw_text: str
+    confidence: float
+    match_score: float
+    center_x: float = 0.0
+    center_y: float = 0.0
+
+    @property
+    def key(self) -> int:
+        return self.augment.id
