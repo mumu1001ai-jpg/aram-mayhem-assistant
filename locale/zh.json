@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "海斗助手",
-    "description": "按需启动的《英雄联盟》海克斯大乱斗 DSH 助手：页面开关启动/停止本地服务，再打开屏幕置顶图标查看英雄、推荐海克斯和出装；同时提供九个 aram_* 工具。首次使用需安装 requirements-dsh.txt 中的 Python 依赖。",
+    "description": "按需启动的《英雄联盟》海克斯大乱斗 DSH 助手：页面开关启动/停止本地服务，再打开屏幕置顶图标查看英雄、推荐海克斯和出装；同时提供九个 aram_* 工具。游戏需使用无边框/窗口化，图标才能置顶显示。首次使用需安装 requirements-dsh.txt 中的 Python 依赖。",
     "detail": "docs/DETAIL.zh.md"
   }
 }
