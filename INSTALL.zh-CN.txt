@@ -39,6 +39,12 @@
 
 四、排查
 --------
+- 安装失败并提示“没有写入权限 / EPERM”：
+  1. 先关闭桌面「海」图标，退出 DSH；
+  2. 如果之前从解压目录安装过，检查并删除残留目录链接：
+     cmd /c rmdir "%USERPROFILE%\.dsh\profiles\desktop\node_modules\aram-mayhem-dsh"
+     （只删链接，不要删源码目录）
+  3. 重新打开 DSH，再用 Plugins → Add plugin 安装 npm 包或目录。
 - 提示找不到 Python：把 cordis.patch.yml 里的 pythonPath 改成 Python 绝对路径。
 - 图标/页面无法启动：在本目录运行
   python scripts/dsh_service.py --port 8123 --root .
