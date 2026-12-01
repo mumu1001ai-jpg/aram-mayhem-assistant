@@ -7,10 +7,10 @@
 
 把《英雄联盟》**海克斯大乱斗**（ARAM: Mayhem）的选人、推荐海克斯和出装数据搬进 DeepSeek Harness。
 
-- **屏幕置顶小图标（主入口）**：插件启动后自动出现一枚金色六边形「海」图标；点击展开为悬浮窗，查看英雄、推荐海克斯和出装，再次收起。窗口置顶、可拖动、记住位置。
-- **DSH 侧边栏页面**：保留完整的「海斗助手」页面（选人 / 推荐海克斯 / 出装），作为副屏或大窗口视图；右上角有 **「桌面图标 开/关」** 开关。
-- **八个 `aram_*` 工具**：让模型查询英雄胜率、海克斯推荐分、出装、当前 LCU 状态，并打开/关闭桌面图标。
-- **本地 Python 服务**：复用统计、LCU、OCR 模块，不依赖 Qt 的页面通过 DSH Host 的 `/aram-api` 同源代理访问；桌面图标直接访问本地服务。
+- **屏幕置顶小图标**：默认不启动。先在页面点击 **「服务 开」**，再点 **「桌面图标 开」**；点击图标展开英雄、推荐海克斯和出装。窗口置顶、可拖动、记住位置。
+- **DSH 侧边栏页面**：完整的「海斗助手」页面（选人 / 推荐海克斯 / 出装），右上角有 **「服务 开/关」** 和 **「桌面图标 开/关」** 两个独立开关。
+- **九个 `aram_*` 工具**：让模型查询英雄胜率、海克斯推荐分、出装、当前 LCU 状态，并启动/停止服务、打开/关闭桌面图标。
+- **本地 Python 服务**：复用统计、LCU、OCR 模块，不依赖 Qt 的页面通过 DSH Host 的 `/aram-api` 同源代理访问；桌面图标直接访问本地服务。**服务不会自动启动**，关闭后释放 Python 进程。
 - **只读**：不读取游戏内存、不自动选人/点海克斯、不修改客户端。
 
 ![插件详情插画](docs/preview.svg)
@@ -36,12 +36,12 @@ python -m pip install -r requirements-dsh.txt
 
 也可以直接运行 `.\install.ps1`（完整依赖），或 `.\install.ps1 -Minimal`（只装图标/页面/LCU，不装 OCR）；不熟悉 PowerShell 的话双击 `install.bat` 即可。桌面图标需要 **PySide6**（已包含在依赖中）。然后在 DSH 的 **Plugins** 里用 **Add plugin** 安装本目录（或由 Agent 用 `plugin_manager install_bundle` 安装）。安装后：
 
-1. 屏幕右上角自动出现「海」图标（插件配置 `overlay: true`）；
-2. 点击图标展开；点「收起」或按 `Esc` 缩回；点击游戏/其他窗口也会自动缩回；
-3. 侧边栏也会出现「海斗助手」页面；
-4. 新开会话后，模型即可使用 `aram_*` 工具。
+1. 打开侧边栏「海斗助手」页面，点击右上角 **「服务 开」**；服务不会随插件自动启动；
+2. 需要桌面图标时再点 **「桌面图标 开」**；点图标展开，点「收起」或按 `Esc` 缩回；
+3. 不用时点 **「服务 关」**，Python 服务会立即停止；桌面图标也会一并关闭；
+4. 新开会话后，模型即可使用 `aram_*` 工具；工具需要服务处于开启状态，也可以让 Agent 调用 `aram_service start`。
 
-> 修改 `pythonPath` 可编辑 `cordis.patch.yml` 的配置。页面与服务固定使用 `127.0.0.1:8123`。若图标未出现，让 Agent 调用 `aram_overlay open`，或检查 `logs/overlay.log`。
+> 修改 `pythonPath` 可编辑 `cordis.patch.yml` 的配置。页面与服务固定使用 `127.0.0.1:8123`。服务未启动时工具会明确报错，不会静默拉起服务。
 
 ### 手动启动服务/图标（排查用）
 
@@ -86,6 +86,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package_share.ps1
 - 海克斯品质使用官方配色：**棱彩**为青→紫→金的虹彩渐变，**黄金**为金色，**白银**为银灰；页面和桌面图标保持一致。
 - 游戏中如果服务是在选人结束后才启动，会通过 **Live Client Data API** 读取当前英雄，不要求重新进选人。
 - 关闭图标或页面开关会退出进程并记住「关闭」，下次插件加载不会再自动弹出；点页面开关或调用 `aram_overlay open` 可重新打开。
+- 关闭 **「服务」** 会终止 Python 进程，并同时关闭桌面图标；下次使用时需重新点「服务 开」。
 - 页面右上角的 **「桌面图标 开/关」** 开关会立即启动/关闭图标，并把偏好保存到 `config/overlay_pref.json`；关闭后即使重载插件也不会自动弹出。
 
 ## 页面
@@ -119,6 +120,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package_share.ps1
 | `aram_lcu` | 当前客户端阶段、队列、我的英雄和备战席 |
 | `aram_scan` | 对局中截图 OCR 当前海克斯卡片并评分 |
 | `aram_refresh` | 从授权数据 URL 下载并原子替换本地缓存 |
+| `aram_service` | 启动 / 停止 / 查询本地 Python 服务（不会自动启动） |
 | `aram_overlay` | 打开 / 关闭 / 查询桌面置顶图标 |
 
 工具与页面复用同一个服务方法；工具不会越过用户执行游戏操作。
@@ -145,7 +147,7 @@ python scripts/sync_data.py --accept-license
 aram-mayhem-assistant/
 ├── package.json                 # DSH bundle manifest
 ├── cordis.patch.yml             # Host 行、pythonPath、overlay
-├── index.js                     # Host 插件：拉起服务、注册 aram_* 工具、自动启动图标
+├── index.js                     # Host 插件：按需启停服务、注册 aram_* 工具
 ├── client.js                    # DSH Web 页面 + 侧边栏入口
 ├── scripts/desktop_overlay.py   # 屏幕置顶小图标 / 展开悬浮窗
 ├── scripts/dsh_service.py       # 本地 HTTP 服务

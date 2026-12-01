@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "ARAM: Mayhem assistant",
-    "description": "A screen-top desktop icon opens into champion, recommended augment and build views for League of Legends ARAM: Mayhem, alongside a DSH page and eight aram_* tools. Install the Python dependencies in requirements-dsh.txt first.",
+    "description": "On-demand ARAM: Mayhem companion for DSH. Start the local service from the page, then open the screen-top icon for champions, recommended augments and builds; includes nine aram_* tools. Install the Python dependencies in requirements-dsh.txt first.",
     "detail": "docs/DETAIL.md"
   }
 }

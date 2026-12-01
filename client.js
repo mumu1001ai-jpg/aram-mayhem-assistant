@@ -8,6 +8,7 @@ window.__ModuleLoader__.load({
     // Web and Electron (app://app) use the DSH same-origin relay; a plain
     // file:// page falls back to the loopback service, which allows null origin.
     const API = location.protocol === 'file:' ? 'http://127.0.0.1:8123' : '/aram-api'
+    const CONTROL = '/aram-control'
     const AUTO_KEY = 'dsh.aram-mayhem.auto-scan.v1'
     const TABS = [
       { id: 'champ', label: '选人' },
@@ -138,6 +139,25 @@ window.__ModuleLoader__.load({
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8' },
         body: JSON.stringify(body || {}),
+        signal: AbortSignal.timeout(timeout),
+      })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
+      return data
+    }
+
+    async function controlGet(path = '/status', timeout = 5000) {
+      const response = await fetch(`${CONTROL}${path}`, { signal: AbortSignal.timeout(timeout) })
+      const data = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
+      return data
+    }
+
+    async function controlPost(path, timeout = 75000) {
+      const response = await fetch(`${CONTROL}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: '{}',
         signal: AbortSignal.timeout(timeout),
       })
       const data = await response.json().catch(() => ({}))
@@ -400,6 +420,9 @@ window.__ModuleLoader__.load({
       })
       const [scanAt, setScanAt] = useState(0)
       const [serviceWait, setServiceWait] = useState(false)
+      const [serviceOn, setServiceOn] = useState(null)
+      const [serviceBusy, setServiceBusy] = useState(false)
+      const [serviceError, setServiceError] = useState('')
       const [overlayOn, setOverlayOn] = useState(null)
       const [overlayBusy, setOverlayBusy] = useState(false)
       const [overlayError, setOverlayError] = useState('')
@@ -417,6 +440,27 @@ window.__ModuleLoader__.load({
         let alive = true
         const pull = async () => {
           try {
+            const data = await controlGet('/status', 4000)
+            if (!alive) return
+            setServiceOn(!!data.running)
+            setServiceError(data.error || '')
+          } catch {
+            if (alive) setServiceOn(false)
+          }
+        }
+        pull()
+        const timer = setInterval(pull, 3000)
+        return () => { alive = false; clearInterval(timer) }
+      }, [])
+
+      useEffect(() => {
+        if (!serviceOn) {
+          setOverlayOn(false)
+          return
+        }
+        let alive = true
+        const pull = async () => {
+          try {
             const data = await get('/overlay/status', 4000)
             if (!alive) return
             setOverlayOn(!!data.running)
@@ -428,9 +472,14 @@ window.__ModuleLoader__.load({
         pull()
         const timer = setInterval(pull, 8000)
         return () => { alive = false; clearInterval(timer) }
-      }, [])
+      }, [serviceOn])
 
       useEffect(() => {
+        if (!serviceOn) {
+          setSnap(null)
+          setLoadError('')
+          return
+        }
         let alive = true
         const pull = async () => {
           try {
@@ -445,13 +494,13 @@ window.__ModuleLoader__.load({
               setScanAt(data.last_scan.at)
             }
           } catch (error) {
-            if (alive) setLoadError(`${error?.message || error}（请求 ${API}/health）`)
+            if (alive) setLoadError(`${error?.message || error}（服务已启动，但请求失败）`)
           }
         }
         pull()
         const timer = setInterval(pull, 2000)
         return () => { alive = false; clearInterval(timer) }
-      }, [])
+      }, [serviceOn])
 
       const myId = snap?.champ_select?.my_champion_id || 0
       useEffect(() => {
@@ -559,8 +608,45 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const toggleService = async () => {
+        if (serviceBusy || serviceOn === null) return
+        const turningOff = !!serviceOn
+        setServiceBusy(true)
+        setServiceError('')
+        try {
+          const data = turningOff
+            ? await controlPost('/stop', 15000)
+            : await controlPost('/start', 75000)
+          if (turningOff) {
+            setServiceOn(false)
+            setSnap(null)
+            setOverlayOn(false)
+            setDetected([])
+            setEvals([])
+            setScanError('')
+            if (data.running) throw new Error(data.error || '服务关闭失败')
+          } else if (data.running || data.starting) {
+            setServiceOn(true)
+          } else {
+            throw new Error(data.error || '服务启动失败')
+          }
+        } catch (error) {
+          setServiceError(String(error?.message || error))
+          try {
+            const status = await controlGet('/status', 4000)
+            setServiceOn(!!status.running)
+          } catch { /* keep previous state */ }
+        } finally {
+          setServiceBusy(false)
+        }
+      }
+
       const toggleOverlay = async () => {
-        if (overlayBusy || overlayOn === null) return
+        if (overlayBusy) return
+        if (!serviceOn) {
+          setOverlayError('请先启动本地服务，再打开桌面图标')
+          return
+        }
         const turningOff = !!overlayOn
         setOverlayBusy(true)
         setOverlayError('')
@@ -598,18 +684,74 @@ window.__ModuleLoader__.load({
         Lobby: '大厅', None: '空闲', Disconnected: '未连接', EndOfGame: '对局结束',
       }[phase] || phase
 
+      const serviceSwitch = h('button', {
+        type: 'button',
+        role: 'switch',
+        'aria-checked': !!serviceOn,
+        'aria-label': '启动或关闭本地服务',
+        title: '启动/关闭本地 Python 服务（不会自动启动）',
+        disabled: serviceBusy || serviceOn === null,
+        onClick: toggleService,
+        style: {
+          ...S.chip,
+          fontFamily: 'inherit', fontSize: 11.5,
+          cursor: serviceBusy || serviceOn === null ? 'wait' : 'pointer',
+          background: serviceOn ? 'rgba(47,158,98,.12)' : 'transparent',
+          borderColor: serviceOn ? '#2F9E62' : 'var(--dsw-alias-border-l2, rgba(128,128,128,.3))',
+          opacity: serviceOn === null ? .6 : 1,
+        },
+      },
+        h('span', {
+          style: {
+            width: 7, height: 7, borderRadius: '50%',
+            background: serviceOn ? '#2F9E62' : '#8A8A8A',
+          },
+        }),
+        `服务 ${serviceBusy ? '…' : serviceOn === null ? '…' : serviceOn ? '开' : '关'}`)
+
+      if (serviceOn === false) {
+        return h('div', { style: S.page },
+          h('div', { style: S.header },
+            h('div', null,
+              h('h1', { style: S.title }, '海斗助手'),
+              h('div', { style: S.sub }, 'ARAM: Mayhem · 按需启动')),
+            serviceSwitch),
+          h('div', { style: S.card, padding: 18 },
+            h('div', { style: { fontWeight: 650, fontSize: 16, marginBottom: 6 } }, '本地服务未启动'),
+            h('div', { style: S.muted }, '服务不会随插件自动启动，也不会一直占用后台。点击「启动服务」后才加载英雄、海克斯、出装和 LCU 数据；不用时请关闭服务。'),
+            h('div', { style: { ...S.row, gap: 8, marginTop: 12, flexWrap: 'wrap' } },
+              h('button', {
+                type: 'button',
+                style: { ...S.primary, opacity: serviceBusy ? .55 : 1 },
+                disabled: serviceBusy,
+                onClick: toggleService,
+              }, serviceBusy ? '启动中…' : '启动服务')),
+            serviceError ? h('div', { style: { ...S.error, marginTop: 10 } }, serviceError) : null,
+            h('div', { style: { ...S.muted, marginTop: 10 } },
+              '启动后仍可在右上角关闭；桌面图标需要单独打开，服务关闭时会一并停止。')),
+          h('div', { style: S.muted },
+            '数据依赖本地 Python 服务（127.0.0.1:8123）。'))
+      }
+
+      if (!snap && serviceOn === null) {
+        return h('div', { style: { ...S.page, justifyContent: 'center', alignItems: 'center', opacity: .75 }, role: 'status' },
+          '正在检测本地服务…')
+      }
+
       if (!snap && loadError) {
         if (!serviceWait) {
           return h('div', { style: { ...S.page, justifyContent: 'center', alignItems: 'center', opacity: .7 }, role: 'status' },
-            '正在启动本地服务，首次启动可能需要几秒…')
+            '服务已启动，正在连接数据…')
         }
         return h('div', { style: S.page },
-          h('div', { style: S.header }, h('div', null, h('h1', { style: S.title }, '海斗助手'), h('div', { style: S.sub }, 'ARAM: Mayhem · 本地数据与 LCU'))),
+          h('div', { style: S.header },
+            h('div', null, h('h1', { style: S.title }, '海斗助手'), h('div', { style: S.sub }, 'ARAM: Mayhem · 服务已启动但数据不可用')),
+            serviceSwitch),
           h('div', { style: S.error, role: 'alert' },
-            h('div', { style: { fontWeight: 650, marginBottom: 4 } }, '本地服务暂不可用'),
+            h('div', { style: { fontWeight: 650, marginBottom: 4 } }, '本地服务已启动，但数据请求失败'),
             h('div', null, loadError),
-            h('div', { style: { ...S.muted, marginTop: 6 } }, '页面会每 2 秒自动重试；插件加载时 Host 也会尝试启动服务。'),
-            h('button', { style: { ...S.btn, marginTop: 8 }, onClick: () => location.reload() }, '立即重试')),
+            h('div', { style: { ...S.muted, marginTop: 6 } }, '可以先关闭服务，再重新启动；也可以检查 Python 日志 logs\\dsh-service.log。'),
+            h('button', { style: { ...S.btn, marginTop: 8 }, onClick: toggleService }, '关闭服务')),
           h('div', { style: { ...S.card, padding: 16, marginTop: 8 } },
             h('div', { style: { fontWeight: 650, marginBottom: 6 } }, '仍无法启动时'),
             h('div', { style: S.muted }, '在插件目录运行：python scripts/dsh_service.py --port 8123 --root .'),
@@ -629,21 +771,22 @@ window.__ModuleLoader__.load({
             h(Chip, { tone: lcu.connected ? 'green' : 'normal', title: lcu.error || undefined },
               `LCU ${lcu.connected ? '已连接' : '未连接'}`),
             h(Chip, null, phaseLabel),
+            serviceSwitch,
             h('button', {
               type: 'button',
               role: 'switch',
               'aria-checked': !!overlayOn,
               'aria-label': '显示屏幕置顶桌面图标',
-              title: '显示或隐藏屏幕置顶的海斗助手图标',
-              disabled: overlayBusy || overlayOn === null,
+              title: serviceOn ? '显示或隐藏屏幕置顶的海斗助手图标' : '请先启动本地服务',
+              disabled: overlayBusy || overlayOn === null || !serviceOn,
               onClick: toggleOverlay,
               style: {
                 ...S.chip,
                 fontFamily: 'inherit', fontSize: 11.5,
-                cursor: overlayBusy || overlayOn === null ? 'wait' : 'pointer',
+                cursor: overlayBusy || overlayOn === null || !serviceOn ? 'not-allowed' : 'pointer',
                 background: overlayOn ? 'rgba(47,158,98,.12)' : 'transparent',
                 borderColor: overlayOn ? '#2F9E62' : 'var(--dsw-alias-border-l2, rgba(128,128,128,.3))',
-                opacity: overlayOn === null ? .6 : 1,
+                opacity: overlayOn === null || !serviceOn ? .6 : 1,
               },
             },
               h('span', {
@@ -666,6 +809,7 @@ window.__ModuleLoader__.load({
             h('button', { style: S.btn, onClick: doSearch, disabled: searchBusy }, searchBusy ? '…' : '查询'))),
 
         loadError ? h('div', { style: S.error, role: 'alert', 'aria-live': 'polite' }, `服务暂时不可用：${loadError}`) : null,
+        serviceError ? h('div', { style: S.error, role: 'alert', 'aria-live': 'polite' }, `本地服务：${serviceError}`) : null,
         overlayError ? h('div', { style: S.error, role: 'alert', 'aria-live': 'polite' }, `桌面图标：${overlayError}`) : null,
         !lcu.connected && lcu.error
           ? h('div', { style: { ...S.muted, flexShrink: 0 } }, `LCU：${lcu.error}。仍可搜索英雄；进入对局后可手动扫描。`)

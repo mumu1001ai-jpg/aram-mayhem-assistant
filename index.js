@@ -16,7 +16,6 @@ const DEFAULTS = {
   pythonPath: 'python',
   host: '127.0.0.1',
   port: 8123,
-  overlay: true,
 }
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -106,9 +105,25 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  async function ensure() {
-    if (await alive()) return
-    if (starting) return starting
+  async function serviceInfo() {
+    try {
+      const response = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1200) })
+      if (!response.ok) return { ok: true, running: false, starting: !!starting }
+      const data = await response.json().catch(() => null)
+      if (data?.service !== 'aram-mayhem-dsh') return { ok: true, running: false, starting: !!starting }
+      return { ok: true, running: true, pid: data.pid, version: data.version, starting: false }
+    } catch {
+      return { ok: true, running: false, starting: !!starting }
+    }
+  }
+
+  async function startService() {
+    const current = await serviceInfo()
+    if (current.running) return current
+    if (starting) {
+      try { await starting } catch { /* propagate below via status */ }
+      return serviceInfo()
+    }
     starting = (async () => {
       if (!existsSync(serviceScript)) throw new Error(`本地服务脚本不存在：${serviceScript}`)
       if (!child) {
@@ -133,14 +148,48 @@ export function apply(ctx, config = {}) {
       )
     })()
     try {
-      return await starting
+      await starting
     } finally {
       starting = null
     }
+    return serviceInfo()
+  }
+
+  async function stopService() {
+    if (starting) {
+      try { await starting } catch { /* start failed */ }
+    }
+    // The icon is a separate process; close it before stopping its API.
+    try {
+      await fetch(`${base}/overlay/stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(1500),
+      })
+    } catch { /* service or icon not running */ }
+    const current = await serviceInfo()
+    if (!current.running) {
+      child = null
+      return current
+    }
+    const pid = child?.pid || current.pid
+    if (pid) {
+      try { process.kill(pid) } catch { /* already gone */ }
+    }
+    const deadline = Date.now() + 5000
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 250))
+      if (!(await alive())) break
+    }
+    child = null
+    return serviceInfo()
   }
 
   async function request(path, options = {}) {
-    await ensure()
+    if (!(await alive())) {
+      throw new Error('海斗助手服务未启动。请打开「海斗助手」页面，点击「服务 开」启动，或调用 aram_service start。')
+    }
     const response = await fetch(`${base}${path}`, {
       ...options,
       signal: options.signal || AbortSignal.timeout(180_000),
@@ -158,7 +207,16 @@ export function apply(ctx, config = {}) {
    */
   async function proxy(req, res) {
     try {
-      await ensure()
+      if (!(await alive())) {
+        res.statusCode = 503
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-store')
+        res.end(JSON.stringify({
+          ok: false,
+          error: '海斗助手服务未启动。请打开插件页面，点击「服务 开」。',
+        }))
+        return
+      }
       const chunks = []
       for await (const chunk of req) chunks.push(chunk)
       const body = chunks.length ? Buffer.concat(chunks) : undefined
@@ -183,6 +241,33 @@ export function apply(ctx, config = {}) {
         ok: false,
         error: `海斗助手本地服务不可达：${error?.message || error}`,
       }))
+    }
+  }
+
+  /** Start/stop/status control plane for the Python service (no auto-start). */
+  async function control(req, res) {
+    const path = (req.url || '/').replace(/^\/aram-control/, '') || '/status'
+    const send = (status, payload) => {
+      res.statusCode = status
+      res.setHeader('Content-Type', 'application/json; charset=utf-8')
+      res.setHeader('Cache-Control', 'no-store')
+      res.end(JSON.stringify(payload))
+    }
+    try {
+      if (req.method === 'GET' && path === '/status') {
+        return send(200, await serviceInfo())
+      }
+      if (req.method === 'POST' && path === '/start') {
+        await startService()
+        return send(200, await serviceInfo())
+      }
+      if (req.method === 'POST' && path === '/stop') {
+        await stopService()
+        return send(200, await serviceInfo())
+      }
+      return send(404, { ok: false, error: 'not found' })
+    } catch (error) {
+      return send(500, { ok: false, running: false, error: String(error?.message || error) })
     }
   }
 
@@ -362,6 +447,30 @@ export function apply(ctx, config = {}) {
     },
   }
 
+  definitions.aram_service = {
+    name: 'aram_service',
+    description: 'Start, stop or inspect the local ARAM: Mayhem Python service. The service does not auto-start; '
+      + 'all data tools require it to be running.',
+    parameters: objectSchema({
+      action: {
+        type: 'string',
+        enum: ['start', 'stop', 'status'],
+        description: 'start launches the local service; stop terminates it; status only reports whether it is running.',
+      },
+    }, []),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async args => {
+      const action = String(args?.action || 'status')
+      if (action === 'start') await startService()
+      if (action === 'stop') await stopService()
+      const info = await serviceInfo()
+      if (info.running) {
+        return `海斗助手服务正在运行（PID ${info.pid}${info.version ? `，v${info.version}` : ''}）。`
+      }
+      return info.starting ? '海斗助手服务正在启动…' : '海斗助手服务未运行。'
+    },
+  }
+
   definitions.aram_overlay = {
     name: 'aram_overlay',
     description: 'Open, close or inspect the always-on-top desktop icon for the ARAM: Mayhem assistant. '
@@ -376,6 +485,7 @@ export function apply(ctx, config = {}) {
     output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
     execute: async args => {
       const action = String(args?.action || 'open')
+      if (!(await alive())) return '海斗助手服务未启动；请让用户先在页面点击「服务 开」，或调用 aram_service start。'
       if (action === 'status') {
         const data = await get('/overlay/status')
         return data.running
@@ -404,36 +514,31 @@ export function apply(ctx, config = {}) {
     'aram-mayhem: local service proxy',
   )
 
+  ctx.effect(
+    () => ctx.webServer.register({
+      kind: 'prefix',
+      path: '/aram-control',
+      handler: control,
+    }),
+    'aram-mayhem: service control',
+  )
+
   ctx.systemPrompt.section({
     name: 'aram-mayhem',
     order: 210,
     text: 'When the user asks about League of Legends ARAM: Mayhem (海克斯大乱斗) champions, augment choices, '
       + 'win rates, builds or the current client state, use the aram_status / aram_champion / aram_augment_rank / '
-      + 'aram_build / aram_lcu tools instead of guessing. Use aram_scan only when a game is running and the user '
+      + 'aram_build / aram_lcu tools instead of guessing. The local service does not auto-start; use aram_service '
+      + 'to start/stop it when needed. '
+      + 'Use aram_scan only when a game is running and the user '
       + 'asks about the cards currently on screen. State the patch and that the data is a partial sample; '
       + 'when giving statistics, mention the source and its CC BY-NC 4.0 non-commercial license. '
       + 'Never present correlation as causation. The plugin is read-only and must not automate picks or gameplay.',
   })
 
-  // Start the local service and the screen-top icon in the background.
-  void ensure()
-    .then(() => {
-      if (cfg.overlay !== false) return post('/overlay/start', {})
-      return null
-    })
-    .catch(error => {
-      console.warn('[aram-mayhem] local service or overlay start failed:', error?.message || error)
-    })
-
+  // Intentionally no auto-start: the service and icon are started from the
+  // page switches, the aram_service tool, or aram_overlay open.
   ctx.effect(() => () => {
-    // The overlay is independent of this Host process; close it when the
-    // plugin is disabled/unloaded, then release the managed service child.
-    try {
-      void fetch(`${base}/overlay/stop`, { method: 'POST', signal: AbortSignal.timeout(1500) }).catch(() => {})
-    } catch { /* ignore */ }
-    if (child) {
-      try { child.kill() } catch { /* already gone */ }
-      child = null
-    }
+    void stopService().catch(() => {})
   })
 }

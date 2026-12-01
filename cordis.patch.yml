@@ -3,4 +3,3 @@
       name: 'aram-mayhem-dsh'
       config:
         pythonPath: python
-        overlay: true
