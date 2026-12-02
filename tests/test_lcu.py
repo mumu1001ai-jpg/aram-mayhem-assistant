@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from src.core.event_bus import EventBus
 from src.core.events import Topics
-from src.lcu.connector import QueueInfo
+from src.lcu.connector import LCUConnector, QueueInfo
 from src.lcu.listener import LCUListener, parse_champ_select, parse_queue_info
 
 
@@ -65,6 +67,27 @@ def test_parse_champ_select_without_data() -> None:
     state = parse_champ_select(None)
     assert state.my_champion_id == 0
     assert state.bench_champion_ids == ()
+
+
+def test_wegame_lockfile_layout_is_discovered(tmp_path: Path) -> None:
+    root = tmp_path / "WeGameApps"
+    lockfile = root / "英雄联盟" / "Game" / "lockfile"
+    lockfile.parent.mkdir(parents=True)
+    lockfile.write_text("LeagueClient:1234:54321:test-token:https", encoding="utf-8")
+    candidates = LCUConnector._lockfile_paths(root)
+    assert lockfile in candidates
+    parsed = LCUConnector._parse_lockfile(lockfile)
+    assert parsed is not None
+    assert parsed.port == 54321
+    assert parsed.token == "test-token"
+
+
+def test_lockfile_roots_include_non_c_drives(monkeypatch) -> None:
+    monkeypatch.setattr(LCUConnector, "_available_drive_roots", staticmethod(lambda: [Path("H:/")]))
+    roots = LCUConnector._lockfile_roots()
+    assert Path("H:/WeGameApps") in roots
+    assert Path("H:/WeGameApps/英雄联盟") in roots
+    assert Path("H:/Riot Games") in roots
 
 
 class FakeClient:

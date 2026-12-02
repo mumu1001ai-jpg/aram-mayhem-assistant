@@ -287,30 +287,121 @@ class LCUConnector:
     @staticmethod
     def _from_common_lockfiles() -> list[LCUCredentials]:
         result: list[LCUCredentials] = []
-        roots = [
-            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Riot Games",
-            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Riot Games",
-            Path(r"C:\Riot Games"),
-            Path(r"D:\Riot Games"),
-            Path.home() / "Riot Games",
-        ]
-        for root in roots:
+        seen_paths: set[Path] = set()
+        for root in LCUConnector._lockfile_roots():
             if not root.exists():
                 continue
-            candidates = [root / "League of Legends" / "lockfile"]
-            try:
-                candidates.extend(root.glob("*/lockfile"))
-            except OSError:
-                pass
+            candidates = LCUConnector._lockfile_paths(root)
             for lockfile in candidates:
                 try:
+                    lockfile = lockfile.resolve()
+                    if lockfile in seen_paths:
+                        continue
+                    seen_paths.add(lockfile)
                     if not lockfile.is_file():
                         continue
                     parsed = LCUConnector._parse_lockfile(lockfile)
                     if parsed:
                         result.append(parsed)
-                    if len(result) >= 4:
+                    if len(result) >= 8:
                         return result
                 except (OSError, PermissionError):
                     continue
         return result
+
+    @staticmethod
+    def _available_drive_roots() -> list[Path]:
+        """Return every local fixed/removable drive, not just C: and D:."""
+
+        if os.name != "nt":
+            return [Path("/")]
+        roots: list[Path] = []
+        try:
+            import ctypes
+
+            mask = int(ctypes.windll.kernel32.GetLogicalDrives())
+            # GetDriveTypeW: 2=removable, 3=fixed, 4=remote, 5=cdrom, 6=ramdisk.
+            for index, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+                if not (mask & (1 << index)):
+                    continue
+                root = Path(f"{letter}:\\")
+                try:
+                    drive_type = int(ctypes.windll.kernel32.GetDriveTypeW(str(root)))
+                except Exception:
+                    drive_type = 3
+                # Network drives can block for seconds; Riot/WeGame installs
+                # are local.  Include fixed/removable/ramdisk only.
+                if drive_type in (2, 3, 6):
+                    roots.append(root)
+        except Exception:
+            for letter in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+                root = Path(f"{letter}:\\")
+                try:
+                    if root.exists():
+                        roots.append(root)
+                except OSError:
+                    continue
+        return roots
+
+    @staticmethod
+    def _lockfile_roots() -> list[Path]:
+        roots: list[Path] = []
+
+        def add(path: Path | str | None) -> None:
+            if not path:
+                return
+            root = Path(path)
+            if root not in roots:
+                roots.append(root)
+
+        program_files = os.environ.get("ProgramFiles")
+        program_files_x86 = os.environ.get("ProgramFiles(x86)")
+        if program_files:
+            add(Path(program_files) / "Riot Games")
+        if program_files_x86:
+            add(Path(program_files_x86) / "Riot Games")
+        add(Path.home() / "Riot Games")
+
+        for drive in LCUConnector._available_drive_roots():
+            add(drive / "Riot Games")
+            add(drive / "Program Files" / "Riot Games")
+            add(drive / "Program Files (x86)" / "Riot Games")
+            # Tencent WeGame installs the Chinese client here, e.g.
+            # H:\WeGameApps\英雄联盟\...
+            add(drive / "WeGameApps")
+            add(drive / "WeGameApps" / "英雄联盟")
+            add(drive / "腾讯游戏")
+            add(drive / "腾讯游戏" / "英雄联盟")
+            add(drive / "英雄联盟")
+            add(drive / "League of Legends")
+            add(drive / "Games" / "League of Legends")
+
+        for key in ("LEAGUE_INSTALL_DIR", "LCU_INSTALL_DIR", "WEGAME_LEAGUE_DIR"):
+            value = os.environ.get(key)
+            if value:
+                add(value)
+        return roots
+
+    @staticmethod
+    def _lockfile_paths(root: Path) -> list[Path]:
+        """Known layout variants for Riot and WeGame clients."""
+
+        paths = [
+            root / "lockfile",
+            root / "League of Legends" / "lockfile",
+            root / "英雄联盟" / "lockfile",
+            root / "Game" / "lockfile",
+            root / "LeagueClient" / "lockfile",
+            root / "Game" / "LeagueClient" / "lockfile",
+            root / "英雄联盟" / "Game" / "lockfile",
+            root / "英雄联盟" / "LeagueClient" / "lockfile",
+            root / "英雄联盟" / "Game" / "LeagueClient" / "lockfile",
+        ]
+        try:
+            paths.extend(root.glob("*/lockfile"))
+            paths.extend(root.glob("*/*/lockfile"))
+            paths.extend(root.glob("*/Game/lockfile"))
+            paths.extend(root.glob("*/*/Game/lockfile"))
+        except OSError:
+            pass
+        return paths
