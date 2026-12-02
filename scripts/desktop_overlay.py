@@ -645,8 +645,10 @@ class FloatingOverlay(QWidget):
             return self.x()
         area = screen.availableGeometry()
         if peek:
-            ratio = 0.30
-            visible = max(24, round(self.width() * (1.0 - ratio)))
+            # Keep only 30% of the icon on screen; the rest stays outside the
+            # right edge until the mouse enters the visible sliver.
+            ratio = 0.70
+            visible = max(18, round(self.width() * (1.0 - ratio)))
             return area.right() - visible
         return area.right() - self.width() + 1
 
