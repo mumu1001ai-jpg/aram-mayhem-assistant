@@ -222,10 +222,14 @@ ERR_PNPM_EPERM ... rename '...\node_modules\aram-mayhem-dsh_tmp_...'
 - 查看 Plugin Manager 的 bundle 详情与错误。
 
 ### 页面显示「本地服务未启动」
-1. 确认 Python 可用：`python --version`；
-2. 安装依赖：`python -m pip install -r requirements-dsh.txt`；
-3. 手动运行 `python scripts/dsh_service.py --port 8123 --root .`，打开 `http://127.0.0.1:8123/health` 检查；
-4. 服务固定使用 8123；端口被占用时先关闭旧进程。
+页面现在会把 `logs/dsh-service.log` 的最后几行直接显示出来，先按报错逐项排查：
+
+1. **Python 不存在或不是同一个 Python**：`where python`、`python --version`；Microsoft Store 的 `python.exe` 别名、或 `pip` 装到另一个 Python，都会导致服务启动后立即退出。建议用 python.org 的 64 位 Python 3.11/3.12，并用同一个 `python -m pip` 安装。
+2. **依赖缺失**：在插件目录执行 `python -m pip install -r requirements-dsh.txt`；日志里通常是 `ModuleNotFoundError`、`No module named 'requests'/'PySide6'/'rapidocr_onnxruntime'`。
+3. **端口 8123 被旧服务占用**：`netstat -ano | findstr :8123`，结束对应 PID；卸载旧版本后旧 Python 服务可能还在后台。
+4. **服务进程启动后立即退出**：看页面错误里的日志尾部；常见是 Python 版本过旧、32 位 Python 没有 onnxruntime/PySide6 轮子、配置文件损坏或无写权限。
+5. **手动验证**：在插件目录运行 `python scripts/dsh_service.py --port 8123 --root .`，再打开 `http://127.0.0.1:8123/health`；前台运行能看到完整 traceback。
+6. 服务固定使用 8123；确认杀毒软件没有拦截 Python/`dsh_service.py`。
 
 ### 扫描不到海克斯
 - 游戏用无边框/窗口化；

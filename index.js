@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -20,6 +20,22 @@ const DEFAULTS = {
 
 const here = dirname(fileURLToPath(import.meta.url))
 const serviceScript = join(here, 'scripts', 'dsh_service.py')
+const serviceLog = join(here, 'logs', 'dsh-service.log')
+
+function readServiceLogTail(maxLines = 14) {
+  try {
+    const text = readFileSync(serviceLog, 'utf8').trimEnd()
+    if (!text) return ''
+    return text.split(/\r?\n/).slice(-maxLines).join('\n')
+  } catch {
+    return ''
+  }
+}
+
+function serviceFailure(prefix) {
+  const tail = readServiceLogTail()
+  return tail ? `${prefix}\n\n最近日志：\n${tail}` : `${prefix}\n\n日志文件：${serviceLog}`
+}
 
 /** @param {unknown} value */
 const asText = value => [{ type: 'text', text: String(value) }]
@@ -127,24 +143,44 @@ export function apply(ctx, config = {}) {
     starting = (async () => {
       if (!existsSync(serviceScript)) throw new Error(`本地服务脚本不存在：${serviceScript}`)
       if (!child) {
+        let logFd = null
+        try {
+          mkdirSync(dirname(serviceLog), { recursive: true })
+          logFd = openSync(serviceLog, 'a')
+        } catch { /* logging is best-effort */ }
+        let spawnError = null
         child = spawn(cfg.pythonPath, [serviceScript, '--port', String(cfg.port), '--root', here], {
           cwd: here,
           detached: true,
-          stdio: 'ignore',
+          stdio: ['ignore', logFd ?? 'ignore', logFd ?? 'ignore'],
           windowsHide: true,
         })
+        if (logFd !== null) closeSync(logFd)
+        child.once('error', error => { spawnError = error })
         child.on('error', () => { child = null })
         child.on('exit', () => { child = null })
+        child._aramSpawnError = () => spawnError
         child.unref()
       }
       const deadline = Date.now() + 60_000
       while (Date.now() < deadline) {
+        const spawnError = child?._aramSpawnError?.()
+        if (spawnError) {
+          throw new Error(`无法启动 Python（${cfg.pythonPath}）：${spawnError.message}`)
+        }
         await new Promise(resolve => setTimeout(resolve, 700))
         if (await alive()) return
+        if (!child) {
+          throw new Error(
+            serviceFailure(`Python 服务进程已退出（${cfg.pythonPath}）。常见原因是依赖缺失、端口 8123 被占用或 Python 版本不兼容。`),
+          )
+        }
       }
       throw new Error(
-        `海斗助手服务启动超时（${base}）。请确认 ${cfg.pythonPath} 可用并安装依赖：`
-        + `python -m pip install -r "${join(here, 'requirements-dsh.txt')}"`,
+        serviceFailure(
+          `海斗助手服务启动超时（${base}）。请确认 ${cfg.pythonPath} 可用并安装依赖：`
+          + `python -m pip install -r "${join(here, 'requirements-dsh.txt')}"`,
+        ),
       )
     })()
     try {
