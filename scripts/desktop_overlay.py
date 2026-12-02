@@ -648,7 +648,7 @@ class FloatingOverlay(QWidget):
             ratio = 0.55
             visible = max(16, round(self.width() * (1.0 - ratio)))
             return area.right() - visible
-        return area.right() - self.width() - 14
+        return area.right() - self.width() + 1
 
     def _snap_right(self) -> None:
         """Backward-compatible alias for the half-hidden right edge."""

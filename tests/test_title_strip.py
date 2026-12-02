@@ -10,7 +10,15 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from src.data.models import OCRLine
+from src.vision.capture import WindowRect
 from src.vision.title_strip import cluster_title_lines
+
+
+def test_safe_area_is_centered_on_ultrawide() -> None:
+    rect = WindowRect(0, 0, 2560, 1080)
+    left, top, right, bottom = rect.safe_crop_box((0.0, 0.0, 1.0, 1.0))
+    assert (right - left, bottom - top) == (1920, 1080)
+    assert left == 320
 
 
 def _line(text: str, x: int, y: int, width: int = 120, height: int = 30) -> OCRLine:
