@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from src.core.settings import VisionSettings
 from src.data.models import OCRLine
-from src.vision.capture import GameWindow, WindowRect
+from src.vision.capture import GameWindow, ScreenCapture, WindowRect
 from src.vision.ocr_engine import StaticOCREngine
 from src.vision.scanner import AugmentDetector
 
@@ -62,6 +62,23 @@ def _lines() -> list[OCRLine]:
 def test_crop_box_is_normalized() -> None:
     rect = WindowRect(100, 50, 1600, 900)
     assert rect.crop_box((0.1, 0.2, 0.5, 0.4)) == (260, 230, 1060, 590)
+
+
+def test_grab_game_converts_bbox_to_width_height(monkeypatch) -> None:
+    window = _window()
+    monkeypatch.setattr("src.vision.capture.find_game_window", lambda: window)
+    capture = ScreenCapture()
+    captured: list[tuple[int, int, int, int]] = []
+
+    def fake_grab(rect):
+        captured.append(rect)
+        return Image.new("RGB", (rect[2], rect[3]), "black")
+
+    monkeypatch.setattr(capture, "grab", fake_grab)
+    capture.grab_game_safe((0.1, 0.2, 0.5, 0.4))
+    # safe_crop_box returns (left, top, right, bottom); grab() needs
+    # (left, top, width, height), not the right/bottom as dimensions.
+    assert captured == [(260, 230, 800, 360)]
 
 
 def test_detector_matches_split_title(matcher, tmp_path) -> None:

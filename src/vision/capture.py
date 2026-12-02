@@ -221,10 +221,10 @@ class ScreenCapture:
         window = find_game_window()
         if window is None:
             raise CaptureError("未找到英雄联盟游戏窗口（请先进入对局）")
-        box = window.rect.crop_box(region)
-        if box[2] <= box[0] or box[3] <= box[1]:
+        left, top, right, bottom = window.rect.crop_box(region)
+        if right <= left or bottom <= top:
             raise CaptureError("裁剪区域超出游戏窗口")
-        image = self.grab(box)
+        image = self.grab((left, top, right - left, bottom - top))
         return image, window
 
     def grab_game_safe(self, region: tuple[float, float, float, float]) -> tuple[Image.Image, GameWindow]:
@@ -233,10 +233,10 @@ class ScreenCapture:
         window = find_game_window()
         if window is None:
             raise CaptureError("未找到英雄联盟游戏窗口（请先进入对局）")
-        box = window.rect.safe_crop_box(region)
-        if box[2] <= box[0] or box[3] <= box[1]:
+        left, top, right, bottom = window.rect.safe_crop_box(region)
+        if right <= left or bottom <= top:
             raise CaptureError("裁剪区域超出游戏窗口")
-        image = self.grab(box)
+        image = self.grab((left, top, right - left, bottom - top))
         return image, window
 
     def grab_fullscreen(self) -> Image.Image:
