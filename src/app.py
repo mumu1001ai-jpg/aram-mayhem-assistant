@@ -153,6 +153,8 @@ class AssistantApp(QObject):
         self._setup_hotkeys()
         if self.demo_mode or self.args.screenshot:
             QTimer.singleShot(250, self._start_demo)
+        if getattr(self.args, "debug_vision", False) and self.scanner is not None:
+            QTimer.singleShot(1200, self.scanner.request_debug)
         if self.args.screenshot:
             QTimer.singleShot(2800, self._capture_screenshot)
             self.args.quit_after = max(3.2, float(self.args.quit_after or 0))
@@ -199,6 +201,7 @@ class AssistantApp(QObject):
             "toggle_mini": cfg.toggle_mini,
             "rescan_augments": cfg.rescan_augments,
             "toggle_click_through": cfg.toggle_click_through,
+            "debug_vision": cfg.debug_vision,
         }
         self.hotkeys.start()
         for name, combo in mapping.items():
@@ -310,6 +313,7 @@ class AssistantApp(QObject):
         self._last_detection = result
         matches = list(result.matches)
         if not matches:
+            self.window.augment_panel.set_waiting("画面已回到对局，等待下一次海克斯出现")
             return
         champion = self._my_summary.champion if self._my_summary else None
         if champion is not None:
@@ -353,6 +357,9 @@ class AssistantApp(QObject):
             self.rescan()
         elif name == "toggle_click_through":
             self.window.toggle_click_through()
+        elif name == "debug_vision" and self.scanner is not None:
+            self.scanner.request_debug()
+            self.window.show_toast("正在导出 F9 视觉调试包…")
 
     # ------------------------------------------------------------------- demo
     def _start_demo(self) -> None:

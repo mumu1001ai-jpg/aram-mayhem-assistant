@@ -14,6 +14,17 @@ import re
 import threading
 import unicodedata
 from collections.abc import Iterable, Sequence
+from functools import lru_cache
+
+try:
+    from pypinyin import lazy_pinyin
+except Exception:  # pragma: no cover - optional at import time
+    lazy_pinyin = None
+
+try:
+    from rapidfuzz import fuzz as rapid_fuzz
+except Exception:  # pragma: no cover - optional at import time
+    rapid_fuzz = None
 
 from .models import (
     Augment,
@@ -214,6 +225,36 @@ def _similarity(left: str, right: str) -> float:
     return difflib.SequenceMatcher(None, left, right, autojunk=False).ratio()
 
 
+@lru_cache(maxsize=4096)
+def _pinyin_key(text: str) -> str:
+    if not text:
+        return ""
+    if lazy_pinyin is None:
+        return text
+    try:
+        return "".join(lazy_pinyin(text, errors="ignore"))
+    except Exception:
+        return text
+
+
+def closed_text_score(left: str, right: str) -> float:
+    """0–1 score combining glyph similarity and pinyin similarity."""
+
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    if rapid_fuzz is not None:
+        glyph = rapid_fuzz.ratio(left, right) / 100.0
+        pinyin = rapid_fuzz.ratio(_pinyin_key(left), _pinyin_key(right)) / 100.0
+    else:
+        glyph = difflib.SequenceMatcher(None, left, right, autojunk=False).ratio()
+        pinyin = difflib.SequenceMatcher(
+            None, _pinyin_key(left), _pinyin_key(right), autojunk=False
+        ).ratio()
+    return 0.6 * glyph + 0.4 * pinyin
+
+
 class NameMatcher:
     """Generic normalized-name index with conservative fuzzy fallback."""
 
@@ -254,6 +295,30 @@ class NameMatcher:
                     if score == 1.0:
                         return best
         if best is not None and best[2] >= self.threshold:
+            return best
+        return None
+
+    def closed_match(self, text: str, *, threshold: float = 0.65) -> tuple[int, str, float] | None:
+        """Closed-set OCR correction with glyph + pinyin similarity."""
+
+        normalized = normalize_text(text)
+        if len(normalized) < 2:
+            return None
+        candidates = text_variants(text)
+        if not candidates:
+            return None
+        best: tuple[int, str, float] | None = None
+        for key, name, variants in self._entries:
+            for candidate in candidates:
+                for variant in variants:
+                    if len(variant) < 2:
+                        continue
+                    score = closed_text_score(candidate, variant)
+                    if best is None or score > best[2]:
+                        best = (key, name, score)
+                    if score >= 0.999:
+                        return best
+        if best is not None and best[2] >= threshold:
             return best
         return None
 
@@ -345,6 +410,30 @@ class StatsMatcher:
             raw_text=text,
             confidence=max(0.0, min(1.0, confidence)),
             match_score=found[2],
+        )
+
+    def match_augment_closed(
+        self,
+        text: str,
+        *,
+        confidence: float = 1.0,
+        threshold: float = 0.65,
+        center_x: float = 0.0,
+        center_y: float = 0.0,
+    ) -> AugmentMatch | None:
+        found = self.augment_matcher.closed_match(text, threshold=threshold)
+        if not found:
+            return None
+        augment = self.repo.get_augment(found[0])
+        if not augment:
+            return None
+        return AugmentMatch(
+            augment=augment,
+            raw_text=text,
+            confidence=max(0.0, min(1.0, confidence)),
+            match_score=found[2],
+            center_x=center_x,
+            center_y=center_y,
         )
 
     def match_augment_lines(

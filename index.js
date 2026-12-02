@@ -413,10 +413,11 @@ export function apply(ctx, config = {}) {
       + 'Use only when the user is in an ARAM: Mayhem game and asks about the current cards.',
     parameters: objectSchema({
       champion: { type: 'string', description: 'Optional champion name/ID; omit to use the champion detected in champ select.' },
+      debug: { type: 'boolean', description: 'Write annotated strip, preprocessed image and OCR log to debug_output/.' },
     }, []),
     output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
     execute: async args => {
-      const data = await post('/scan', { champion: args?.champion || undefined })
+      const data = await post('/scan', { champion: args?.champion || undefined, debug: !!args?.debug })
       if (!data.ok) return `识别失败：${data.error || '未知原因'}`
       if (!data.matches?.length) return '没有识别到海克斯卡片。请确认游戏使用无边框/窗口化，并调整识别区域。'
       const lines = [`识别到 ${data.matches.length} 张卡片：${data.matches.map(item => `${item.name}（${Math.round(item.confidence * 100)}%）`).join(' / ')}`]
@@ -425,6 +426,7 @@ export function apply(ctx, config = {}) {
         lines.push('', '按当前英雄推荐：')
         data.evaluations.forEach((item, index) => lines.push(`${index + 1}. ${fmtEval(item)}`))
       }
+      if (args?.debug) lines.push('', '调试截图与 OCR 日志已写入 debug_output/。')
       lines.push('', await dataNote())
       return lines.join('\n')
     },

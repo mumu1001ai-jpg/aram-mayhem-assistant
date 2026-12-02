@@ -32,6 +32,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--demo", action="store_true", help="使用演示数据启动，不连接 LCU")
     parser.add_argument("--no-lcu", action="store_true", help="不连接英雄联盟客户端")
     parser.add_argument("--debug", action="store_true", help="输出调试日志")
+    parser.add_argument("--debug-vision", action="store_true", help="启动后导出一次 F9 视觉调试包")
     parser.add_argument("--screenshot", default="", help="启动演示并保存窗口截图后退出")
     parser.add_argument("--quit-after", type=float, default=0.0, help="N 秒后自动退出（调试用）")
     parser.add_argument("--settings", default="", help="使用自定义 settings.json")

@@ -47,6 +47,22 @@ class WindowRect:
         bottom = top + max(1, round(max(0.0, min(1.0, height)) * self.height))
         return (left, top, min(right, self.right), min(bottom, self.bottom))
 
+    def safe_crop_box(self, region: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
+        """Crop relative to a centered 16:9 safe area.
+
+        On a 21:9 monitor, the card row remains centered in the 16:9 region
+        rather than stretching into the ultrawide side bars.
+        """
+
+        safe_width = min(self.width, round(self.height * 16 / 9))
+        safe_left = self.left + (self.width - safe_width) // 2
+        x, y, width, height = region
+        left = safe_left + round(max(0.0, min(1.0, x)) * safe_width)
+        top = self.top + round(max(0.0, min(1.0, y)) * self.height)
+        right = left + max(1, round(max(0.0, min(1.0, width)) * safe_width))
+        bottom = top + max(1, round(max(0.0, min(1.0, height)) * self.height))
+        return (left, top, min(right, self.right), min(bottom, self.bottom))
+
 
 @dataclass(frozen=True)
 class GameWindow:
@@ -206,6 +222,18 @@ class ScreenCapture:
         if window is None:
             raise CaptureError("未找到英雄联盟游戏窗口（请先进入对局）")
         box = window.rect.crop_box(region)
+        if box[2] <= box[0] or box[3] <= box[1]:
+            raise CaptureError("裁剪区域超出游戏窗口")
+        image = self.grab(box)
+        return image, window
+
+    def grab_game_safe(self, region: tuple[float, float, float, float]) -> tuple[Image.Image, GameWindow]:
+        """Capture inside a centered 16:9 safe area (ultrawide friendly)."""
+
+        window = find_game_window()
+        if window is None:
+            raise CaptureError("未找到英雄联盟游戏窗口（请先进入对局）")
+        box = window.rect.safe_crop_box(region)
         if box[2] <= box[0] or box[3] <= box[1]:
             raise CaptureError("裁剪区域超出游戏窗口")
         image = self.grab(box)

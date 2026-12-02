@@ -9,14 +9,18 @@
     "opacity": 0.97,
     "always_on_top": true,
     "mini": false,
-    "click_through": false
+    "click_through": false,
+    "edge_hide": true,
+    "edge_hide_ratio": 0.55,
+    "edge_hover_delay_ms": 400
   },
   "hotkeys": {
     "enabled": true,
     "toggle_visible": "Ctrl+Shift+H",
     "toggle_mini": "Ctrl+Shift+M",
     "rescan_augments": "Ctrl+Shift+R",
-    "toggle_click_through": "Ctrl+Shift+L"
+    "toggle_click_through": "Ctrl+Shift+L",
+    "debug_vision": "F9"
   },
   "lcu": {
     "enabled": true,
@@ -27,13 +31,22 @@
   },
   "vision": {
     "enabled": true,
-    "interval": 1.5,
+    "interval": 0.25,
     "region": [
       0.06,
       0.12,
       0.88,
       0.76
     ],
+    "augment_title_strip": [
+      0.08,
+      0.38,
+      0.84,
+      0.055
+    ],
+    "card_merge_gap_ratio": 0.025,
+    "ocr_closed_threshold": 0.65,
+    "debug_vision": false,
     "ocr_min_confidence": 0.45,
     "match_threshold": 0.72,
     "min_matches": 2,

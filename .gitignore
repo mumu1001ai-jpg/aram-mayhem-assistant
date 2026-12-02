@@ -18,6 +18,7 @@ data/raw/
 config/settings.local.json
 screenshots/
 dist/
+debug_output/
 __pycache__/
 *.py[cod]
 *.tgz

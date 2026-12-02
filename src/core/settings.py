@@ -28,15 +28,9 @@ class WindowSettings:
     always_on_top: bool = True
     mini: bool = False
     click_through: bool = False
-
-
-@dataclass
-class HotkeySettings:
-    enabled: bool = True
-    toggle_visible: str = "Ctrl+Shift+H"
-    toggle_mini: str = "Ctrl+Shift+M"
-    rescan_augments: str = "Ctrl+Shift+R"
-    toggle_click_through: str = "Ctrl+Shift+L"
+    edge_hide: bool = True
+    edge_hide_ratio: float = 0.55
+    edge_hover_delay_ms: int = 400
 
 
 @dataclass
@@ -49,10 +43,24 @@ class LCUSettings:
 
 
 @dataclass
+class HotkeySettings:
+    enabled: bool = True
+    toggle_visible: str = "Ctrl+Shift+H"
+    toggle_mini: str = "Ctrl+Shift+M"
+    rescan_augments: str = "Ctrl+Shift+R"
+    toggle_click_through: str = "Ctrl+Shift+L"
+    debug_vision: str = "F9"
+
+
+@dataclass
 class VisionSettings:
     enabled: bool = True
-    interval: float = 1.5
+    interval: float = 0.25
     region: list[float] = field(default_factory=lambda: [0.06, 0.12, 0.88, 0.76])
+    augment_title_strip: list[float] = field(default_factory=lambda: [0.08, 0.38, 0.84, 0.055])
+    card_merge_gap_ratio: float = 0.025
+    ocr_closed_threshold: float = 0.65
+    debug_vision: bool = False
     ocr_min_confidence: float = 0.45
     match_threshold: float = 0.72
     min_matches: int = 2
@@ -134,6 +142,8 @@ class Settings:
         w.height = max(320, min(1400, int(w.height)))
         w.min_width = max(300, min(w.width, int(w.min_width)))
         w.opacity = max(0.35, min(1.0, float(w.opacity)))
+        w.edge_hide_ratio = max(0.25, min(0.8, float(w.edge_hide_ratio)))
+        w.edge_hover_delay_ms = max(100, min(1500, int(w.edge_hover_delay_ms)))
         if w.x is not None:
             w.x = int(w.x)
         if w.y is not None:
@@ -143,23 +153,29 @@ class Settings:
         self.lcu.reconnect_interval = max(1.0, min(60.0, float(self.lcu.reconnect_interval)))
         self.lcu.request_timeout = max(1.0, min(30.0, float(self.lcu.request_timeout)))
 
-        self.vision.interval = max(0.5, min(15.0, float(self.vision.interval)))
+        self.vision.interval = max(0.15, min(15.0, float(self.vision.interval)))
         self.vision.ocr_min_confidence = max(0.0, min(0.99, float(self.vision.ocr_min_confidence)))
         self.vision.match_threshold = max(0.4, min(1.0, float(self.vision.match_threshold)))
+        self.vision.ocr_closed_threshold = max(0.4, min(1.0, float(self.vision.ocr_closed_threshold)))
+        self.vision.card_merge_gap_ratio = max(0.005, min(0.12, float(self.vision.card_merge_gap_ratio)))
         self.vision.min_matches = max(1, min(6, int(self.vision.min_matches)))
         self.vision.cooldown = max(0.0, min(120.0, float(self.vision.cooldown)))
 
-        region = self.vision.region
-        if not isinstance(region, (list, tuple)) or len(region) != 4:
-            warnings.append("vision.region 无效，已恢复默认区域")
-            self.vision.region = [0.06, 0.12, 0.88, 0.76]
-        else:
+        for attr, default in (
+            ("region", [0.06, 0.12, 0.88, 0.76]),
+            ("augment_title_strip", [0.08, 0.38, 0.84, 0.055]),
+        ):
+            region = getattr(self.vision, attr)
+            if not isinstance(region, (list, tuple)) or len(region) != 4:
+                warnings.append(f"vision.{attr} 无效，已恢复默认区域")
+                setattr(self.vision, attr, default)
+                continue
             x, y, width, height = (float(v) for v in region)
             x = max(0.0, min(0.99, x))
             y = max(0.0, min(0.99, y))
             width = max(0.05, min(1.0 - x, width))
-            height = max(0.05, min(1.0 - y, height))
-            self.vision.region = [round(x, 4), round(y, 4), round(width, 4), round(height, 4)]
+            height = max(0.005, min(1.0 - y, height))
+            setattr(self.vision, attr, [round(x, 4), round(y, 4), round(width, 4), round(height, 4)])
 
         self.data.refresh_hours = max(0.25, min(24 * 30, float(self.data.refresh_hours)))
         return warnings

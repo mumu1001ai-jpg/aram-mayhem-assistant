@@ -58,7 +58,7 @@ class AugmentPanel(QWidget):
 
     def set_waiting(self, message: str = "进入对局后自动识别海克斯卡片") -> None:
         clear_layout(self.layout)
-        header = SectionHeader("海克斯三选一", "识别待机")
+        header = SectionHeader("海克斯选择", "识别待机")
         self.layout.addWidget(header)
         card = QFrame()
         card.setObjectName("Card")
@@ -108,7 +108,7 @@ class AugmentPanel(QWidget):
             self.layout.addWidget(self._empty_detection(raw_matches))
             self.layout.addStretch(1)
         else:
-            header = SectionHeader("候选评分", f"{len(evaluations)} 张 · 按推荐度排序")
+            header = SectionHeader(f"本局 {len(evaluations)} 选一", f"{len(evaluations)} 张 · 按推荐度排序")
             self.layout.addWidget(header)
             for evaluation in evaluations:
                 self.layout.addWidget(self._candidate_card(evaluation, champion))

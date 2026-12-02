@@ -281,6 +281,7 @@ class AugmentMatch:
     match_score: float
     center_x: float = 0.0
     center_y: float = 0.0
+    x_center_ratio: float = 0.0
 
     @property
     def key(self) -> int:

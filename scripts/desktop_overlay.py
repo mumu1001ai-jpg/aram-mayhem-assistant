@@ -19,7 +19,19 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from PySide6.QtCore import QEvent, QLockFile, QPoint, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QLockFile,
+    QParallelAnimationGroup,
+    QPoint,
+    QPropertyAnimation,
+    QRectF,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -355,6 +367,8 @@ class IconWidget(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             if not self._moved:
                 self.clicked.emit()
+            else:
+                self._overlay._on_icon_drag_release()
             self._press = None
         super().mouseReleaseEvent(event)
 
@@ -438,6 +452,11 @@ class FloatingOverlay(QWidget):
         self._expanded_at = 0.0
         self._signature: Any = None
         self._search_busy = False
+        self._peeked = False
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self._hide_peek)
+        self._icon_animation: QParallelAnimationGroup | None = None
         self._state_path = root / "config" / "overlay_state.json"
         self._pid_path = root / "data" / "cache" / "overlay.pid"
         self._lock_path = root / "data" / "cache" / "overlay.lock"
@@ -480,6 +499,11 @@ class FloatingOverlay(QWidget):
         self._top_timer.setInterval(1200)
         self._top_timer.timeout.connect(self._raise_topmost)
         self._top_timer.start()
+        self._f9_down = False
+        self._f9_timer = QTimer(self)
+        self._f9_timer.setInterval(80)
+        self._f9_timer.timeout.connect(self._poll_f9)
+        self._f9_timer.start()
         QTimer.singleShot(120, self._api.get_snapshot)
         if start_expanded:
             QTimer.singleShot(200, self.expand)
@@ -591,6 +615,11 @@ class FloatingOverlay(QWidget):
         self.expanded = expanded
         if expanded:
             self._expanded_at = time.monotonic()
+            self._hide_timer.stop()
+            if self._icon_animation is not None:
+                self._icon_animation.stop()
+                self._icon_animation = None
+            self.setWindowOpacity(1.0)
             self.stack.setCurrentIndex(1)
             self.setMinimumSize(350, 480)
             self.setMaximumSize(500, 900)
@@ -604,21 +633,96 @@ class FloatingOverlay(QWidget):
             self.setMinimumSize(68, 68)
             self.setMaximumSize(68, 68)
             self.resize(68, 68)
-            self._snap_right()
+            self._hide_timer.stop()
+            self._peeked = True
+            self._snap_icon(peek=True, animate=False)
+            self.setWindowOpacity(0.45)
             self._raise_topmost()
 
+    def _edge_x(self, peek: bool) -> int:
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return self.x()
+        area = screen.availableGeometry()
+        if peek:
+            ratio = 0.55
+            visible = max(16, round(self.width() * (1.0 - ratio)))
+            return area.right() - visible
+        return area.right() - self.width() - 14
+
     def _snap_right(self) -> None:
-        """Collapsed icon always hugs the right edge, never the middle."""
+        """Backward-compatible alias for the half-hidden right edge."""
+
+        self._snap_icon(peek=True, animate=False)
+
+    def _snap_icon(self, *, peek: bool, animate: bool) -> None:
         screen = self.screen() or QApplication.primaryScreen()
         if screen is None:
             return
         area = screen.availableGeometry()
-        margin = 14
-        top_offset = 96
-        x = area.right() - self.width() - margin
-        y = area.top() + top_offset
-        y = max(area.top() + margin, min(y, area.bottom() - self.height() - margin))
-        self.move(x, y)
+        target_x = self._edge_x(peek)
+        target_y = self.y()
+        target_y = max(area.top() + 12, min(target_y, area.bottom() - self.height() - 12))
+        target = QPoint(target_x, target_y)
+        self._peeked = peek
+        if not animate or not self.isVisible():
+            self.move(target)
+            self.setWindowOpacity(0.45 if peek else 1.0)
+            return
+        if self._icon_animation is not None:
+            self._icon_animation.stop()
+        group = QParallelAnimationGroup(self)
+        move = QPropertyAnimation(self, b"pos", group)
+        move.setDuration(180)
+        move.setStartValue(self.pos())
+        move.setEndValue(target)
+        move.setEasingCurve(QEasingCurve.Type.OutCubic)
+        fade = QPropertyAnimation(self, b"windowOpacity", group)
+        fade.setDuration(180)
+        fade.setStartValue(float(self.windowOpacity()))
+        fade.setEndValue(0.45 if peek else 1.0)
+        fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        group.addAnimation(move)
+        group.addAnimation(fade)
+        group.finished.connect(lambda: setattr(self, "_icon_animation", None))
+        self._icon_animation = group
+        group.start()
+
+    def _reveal_icon(self) -> None:
+        if self.expanded:
+            return
+        self._hide_timer.stop()
+        self._snap_icon(peek=False, animate=True)
+
+    def _hide_peek(self) -> None:
+        if self.expanded or self.underMouse():
+            return
+        self._snap_icon(peek=True, animate=True)
+
+    def enterEvent(self, event):
+        self._hide_timer.stop()
+        if not self.expanded:
+            self._reveal_icon()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if not self.expanded:
+            self._hide_timer.start(400)
+        super().leaveEvent(event)
+
+    def _on_icon_drag_release(self) -> None:
+        if self.expanded:
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        if self.x() + self.width() >= area.right() - 20 or self.x() <= area.left() + 20:
+            self._snap_icon(peek=True, animate=True)
+        else:
+            self._peeked = False
+            self.setWindowOpacity(1.0)
+        self._save_position()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -657,7 +761,6 @@ class FloatingOverlay(QWidget):
         self._apply_mode(True)
         self.raise_()
         self.activateWindow()
-
     def collapse(self) -> None:
         if not self.expanded:
             return
@@ -1103,7 +1206,7 @@ class FloatingOverlay(QWidget):
         self.content_layout.addLayout(row)
 
     # --------------------------------------------------------------- actions
-    def _scan(self) -> None:
+    def _scan(self, *, debug: bool = False) -> None:
         if self.scanning:
             return
         active = self._active()
@@ -1114,7 +1217,18 @@ class FloatingOverlay(QWidget):
         self.scanning = True
         self.scan_error = ""
         self._rebuild(force=True)
-        self._api.scan(champion)
+        self._api.scan(champion, debug=debug)
+
+    def _poll_f9(self) -> None:
+        if os.name != "nt":
+            return
+        try:
+            down = bool(ctypes.windll.user32.GetAsyncKeyState(0x78) & 0x8000)
+        except OSError:
+            return
+        if down and not self._f9_down:
+            self._scan(debug=True)
+        self._f9_down = down
 
     def _search_champion(self) -> None:
         if self._search_busy:
@@ -1182,11 +1296,11 @@ class ApiClient(QWidget):
         finally:
             reply.deleteLater()
 
-    def scan(self, champion_id: int | None) -> None:
+    def scan(self, champion_id: int | None, *, debug: bool = False) -> None:
         if self._scan_pending:
             return
         self._scan_pending = True
-        reply = self._request("/scan", "post", {"champion": champion_id})
+        reply = self._request("/scan", "post", {"champion": champion_id, "debug": debug})
         reply.finished.connect(lambda: self._scan_done(reply))
 
     def _scan_done(self, reply: QNetworkReply) -> None:

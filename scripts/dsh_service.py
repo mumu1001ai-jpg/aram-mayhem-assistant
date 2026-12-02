@@ -65,7 +65,7 @@ from src.lcu.listener import parse_champ_select, parse_queue_info
 log = logging.getLogger("aram-dsh-service")
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "0.3.3"
+VERSION = "0.4.0"
 IN_GAME_PHASES = {"InProgress", "Reconnect"}
 
 
@@ -586,7 +586,7 @@ class AramService:
         }
 
     # -------------------------------------------------------------------- scan
-    def scan(self, champion_query: str | int | None = None) -> dict[str, Any]:
+    def scan(self, champion_query: str | int | None = None, *, debug: bool = False) -> dict[str, Any]:
         with self._scan_lock:
             try:
                 from src.vision.capture import CaptureError, ScreenCapture
@@ -612,7 +612,7 @@ class AramService:
                 if self._ocr is None:
                     self._ocr = RapidOCREngine(min_confidence=vision.ocr_min_confidence)
                 detector = AugmentDetector(capture, self._ocr, self.matcher, vision)
-                result = detector.detect_once(force=True)
+                result = detector.detect_once(force=True, debug=debug)
                 matches = list(result.matches)
                 evaluations = (
                     self.matcher.evaluate_detected(champion.id, matches)
@@ -631,10 +631,14 @@ class AramService:
                             "confidence": match.confidence,
                             "match_score": match.match_score,
                             "raw_text": match.raw_text,
+                            "x_center_ratio": match.x_center_ratio,
                         }
                         for match in matches
                     ],
                     "evaluations": [_evaluation_json(item) for item in evaluations],
+                    "card_count": result.card_count,
+                    "stable": result.stable,
+                    "ocr_texts": list(result.ocr_texts),
                     "ocr_lines": result.ocr_lines,
                     "elapsed": result.elapsed,
                     "image_size": list(result.image_size),
@@ -931,7 +935,7 @@ def _handler_for(service: AramService):
             try:
                 body = self._body()
                 if path == "/scan":
-                    return self._send(200, service.scan(body.get("champion")))
+                    return self._send(200, service.scan(body.get("champion"), debug=bool(body.get("debug"))))
                 if path == "/refresh":
                     return self._send(200, {"ok": True, "meta": service.refresh(str(body.get("url") or ""))})
                 if path == "/overlay/start":
