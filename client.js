@@ -415,6 +415,7 @@ window.__ModuleLoader__.load({
       const [evals, setEvals] = useState([])
       const [scanError, setScanError] = useState('')
       const [scanning, setScanning] = useState(false)
+      const [scanCountdown, setScanCountdown] = useState(0)
       const [autoScan, setAutoScan] = useState(() => {
         try { return localStorage.getItem(AUTO_KEY) === '1' } catch { return false }
       })
@@ -523,9 +524,19 @@ window.__ModuleLoader__.load({
       const lcu = snap?.lcu || {}
       const canScan = !!lcu.in_game || lcu.phase === 'InProgress' || lcu.phase === 'Reconnect'
 
-      const runScan = async (championOverride) => {
+      const runScan = async (championOverride, { delayMs = 0 } = {}) => {
         if (scanningRef.current) return
         scanningRef.current = true
+        if (delayMs > 0) {
+          // The DSH page covers the game while it is focused.  Give the user
+          // time to switch back to the game before the service captures the
+          // screen; otherwise the title strip contains the DSH page itself.
+          for (let remaining = Math.ceil(delayMs / 1000); remaining > 0; remaining -= 1) {
+            setScanCountdown(remaining)
+            await new Promise(resolve => setTimeout(resolve, 1000))
+          }
+          setScanCountdown(0)
+        }
         setScanning(true)
         setScanError('')
         try {
@@ -539,6 +550,7 @@ window.__ModuleLoader__.load({
           }
           setDetected(data.matches || [])
           setEvals(data.evaluations || [])
+          if (!(data.matches || []).length && data.warning) setScanError(data.warning)
           setScanAt(data.at || Date.now() / 1000)
           lastScanRef.current = data.at || Date.now() / 1000
         } catch (error) {
@@ -553,7 +565,9 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (!autoScan || !canScan || tab !== 'augment') return
         const timer = setInterval(() => {
-          if (!scanningRef.current) scanRef.current?.(scanChampionId)
+          // If the DSH page is focused it covers the game; a capture would only
+          // see DSH text.  Skip automatic scans until the game is in front.
+          if (!scanningRef.current && !document.hasFocus()) scanRef.current?.(scanChampionId)
         }, 6000)
         return () => clearInterval(timer)
       }, [autoScan, canScan, scanChampionId, tab])
@@ -886,8 +900,11 @@ window.__ModuleLoader__.load({
                       h('button', {
                         style: { ...S.primary, opacity: scanning ? .55 : 1 },
                         disabled: scanning,
-                        onClick: () => runScan(scanChampionId),
-                      }, scanning ? '识别中…' : '立即扫描'))),
+                        onClick: () => runScan(scanChampionId, { delayMs: 3000 }),
+                        title: '点击后 3 秒再截图，请在这 3 秒内切回游戏画面并让海克斯卡片保持可见',
+                      }, scanCountdown ? `请切回游戏 ${scanCountdown}` : scanning ? '识别中…' : '扫描（3秒后）'))),
+                  h('div', { style: { ...S.muted, marginTop: 6, fontSize: 11.5 } },
+                    '扫描会先倒计时 3 秒：请在这 3 秒内切回游戏，并让海克斯卡片保持可见。DSH 窗口盖住游戏时只能OCR到DSH页面。'),
                   scanError ? h('div', { style: S.error, role: 'alert', 'aria-live': 'polite' }, scanError) : null,
                   !canScan
                     ? h('div', { style: { ...S.card, padding: 16, ...S.muted } },

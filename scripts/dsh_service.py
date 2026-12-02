@@ -65,7 +65,7 @@ from src.lcu.listener import parse_champ_select, parse_queue_info
 log = logging.getLogger("aram-dsh-service")
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "0.4.7"
+VERSION = "0.4.8"
 IN_GAME_PHASES = {"InProgress", "Reconnect"}
 
 
@@ -644,6 +644,18 @@ class AramService:
                     "image_size": list(result.image_size),
                     "window_title": result.window_title,
                 }
+                if not matches:
+                    joined = " ".join(result.ocr_texts)
+                    if any(marker in joined for marker in ("DSH", "海克斯卡片", "刷新", "MySQL", "MYSQL")):
+                        payload["warning"] = (
+                            "截图被 DSH 页面或其他窗口遮挡。点扫描后会倒计时 3 秒，"
+                            "请在这 3 秒内切回游戏，让海克斯卡片保持可见。"
+                        )
+                    else:
+                        payload["warning"] = (
+                            "当前画面没有识别到海克斯卡片。请等三/四张卡片真正出现时再扫描；"
+                            "如果卡片已经出现，请确认游戏是窗口化/无边框，并查看 debug_output 的标题带。"
+                        )
                 self._last_scan = payload
                 return payload
             except (CaptureError, OCRError) as exc:
