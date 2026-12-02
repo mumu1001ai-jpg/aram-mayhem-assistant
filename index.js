@@ -152,6 +152,16 @@ export function apply(ctx, config = {}) {
     } finally {
       starting = null
     }
+    // A fresh service start is an explicit user action; show the icon as well.
+    // The icon remains independently switchable, and stopService closes it.
+    try {
+      await fetch(`${base}/overlay/start`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ persist: true }),
+        signal: AbortSignal.timeout(12_000),
+      })
+    } catch { /* service is still usable without PySide6/icon */ }
     return serviceInfo()
   }
 

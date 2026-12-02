@@ -636,7 +636,7 @@ class FloatingOverlay(QWidget):
             self._hide_timer.stop()
             self._peeked = True
             self._snap_icon(peek=True, animate=False)
-            self.setWindowOpacity(0.45)
+            self.setWindowOpacity(0.62)
             self._raise_topmost()
 
     def _edge_x(self, peek: bool) -> int:
@@ -645,8 +645,8 @@ class FloatingOverlay(QWidget):
             return self.x()
         area = screen.availableGeometry()
         if peek:
-            ratio = 0.55
-            visible = max(16, round(self.width() * (1.0 - ratio)))
+            ratio = 0.30
+            visible = max(24, round(self.width() * (1.0 - ratio)))
             return area.right() - visible
         return area.right() - self.width() + 1
 
@@ -667,7 +667,7 @@ class FloatingOverlay(QWidget):
         self._peeked = peek
         if not animate or not self.isVisible():
             self.move(target)
-            self.setWindowOpacity(0.45 if peek else 1.0)
+            self.setWindowOpacity(0.62 if peek else 1.0)
             return
         if self._icon_animation is not None:
             self._icon_animation.stop()
@@ -680,7 +680,7 @@ class FloatingOverlay(QWidget):
         fade = QPropertyAnimation(self, b"windowOpacity", group)
         fade.setDuration(180)
         fade.setStartValue(float(self.windowOpacity()))
-        fade.setEndValue(0.45 if peek else 1.0)
+        fade.setEndValue(0.62 if peek else 1.0)
         fade.setEasingCurve(QEasingCurve.Type.OutCubic)
         group.addAnimation(move)
         group.addAnimation(fade)
@@ -698,6 +698,17 @@ class FloatingOverlay(QWidget):
         if self.expanded or self.underMouse():
             return
         self._snap_icon(peek=True, animate=True)
+
+    def _startup_peek(self) -> None:
+        """Show the icon fully for a moment when it first launches."""
+        if self.expanded:
+            return
+        self._snap_icon(peek=False, animate=True)
+        QTimer.singleShot(1800, self._startup_settle)
+
+    def _startup_settle(self) -> None:
+        if not self.expanded and not self.underMouse():
+            self._snap_icon(peek=True, animate=True)
 
     def enterEvent(self, event):
         self._hide_timer.stop()
@@ -1393,6 +1404,8 @@ def main(argv: list[str] | None = None) -> int:
         persist_pref=bool(args.pid_file),
     )
     overlay.show()
+    if not args.expanded:
+        QTimer.singleShot(300, overlay._startup_peek)
     if args.tab != "champ":
         QTimer.singleShot(300, lambda: overlay._select_tab(args.tab))
     if args.screenshot:

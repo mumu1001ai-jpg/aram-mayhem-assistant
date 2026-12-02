@@ -627,6 +627,10 @@ window.__ModuleLoader__.load({
             if (data.running) throw new Error(data.error || '服务关闭失败')
           } else if (data.running || data.starting) {
             setServiceOn(true)
+            try {
+              const overlay = await get('/overlay/status', 4000)
+              setOverlayOn(!!overlay.running)
+            } catch { /* status poll will catch up */ }
           } else {
             throw new Error(data.error || '服务启动失败')
           }
@@ -727,8 +731,8 @@ window.__ModuleLoader__.load({
                 onClick: toggleService,
               }, serviceBusy ? '启动中…' : '启动服务')),
             serviceError ? h('div', { style: { ...S.error, marginTop: 10 } }, serviceError) : null,
-            h('div', { style: { ...S.muted, marginTop: 10 } },
-              '启动后仍可在右上角关闭；桌面图标需要单独打开，服务关闭时会一并停止。')),
+            h('div', { style: { ...S.muted }, 'data-testid': 'service-note' },
+              '启动服务时会一并显示桌面图标；图标可在右上角单独关闭，服务关闭时会一并停止。')),
           h('div', { style: S.muted },
             '数据依赖本地 Python 服务（127.0.0.1:8123）。'))
       }
