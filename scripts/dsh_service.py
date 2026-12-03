@@ -21,6 +21,7 @@ Endpoints (all JSON, CORS enabled for the local DSH page):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import logging
@@ -65,7 +66,7 @@ from src.lcu.listener import parse_champ_select, parse_queue_info
 log = logging.getLogger("aram-dsh-service")
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "0.4.8"
+VERSION = "0.4.9"
 IN_GAME_PHASES = {"InProgress", "Reconnect"}
 
 
@@ -682,6 +683,43 @@ class AramService:
             self._data_error = ""
             return {**_meta_json(meta), "counts": self.repo.counts()}
 
+    def sync_latest(self, *, accept_license: bool = False) -> dict[str, Any]:
+        """Fetch the upstream AramHex snapshot, rebuild the seed and re-import.
+
+        This is intentionally manual: the data is CC BY-NC 4.0 and the upstream
+        snapshot changes irregularly, so the service must not silently download
+        or replace the bundled seed in the background.
+        """
+
+        if not accept_license:
+            raise ServiceError(
+                "更新数据前需要确认数据许可：AramHex 数据为 CC BY-NC 4.0，"
+                "必须署名、禁止商业使用。"
+            )
+        with self._refresh_lock:
+            try:
+                from scripts.sync_data import sync as sync_latest_data
+
+                data = sync_latest_data(
+                    out=self.seed_path,
+                    db=None,
+                    accept_license=True,
+                    timeout=120.0,
+                )
+                digest = hashlib.sha256(self.seed_path.read_bytes()).hexdigest()
+                meta = self.repo.import_dataset(data, seed_hash=digest)
+                self.matcher.invalidate()
+                self.epoch += 1
+                self._summary_cache.clear()
+                self.meta = meta
+                self._data_error = ""
+                return {**_meta_json(meta), "counts": self.repo.counts()}
+            except ServiceError:
+                raise
+            except Exception as exc:
+                log.exception("latest data sync failed")
+                raise ServiceError(f"更新数据失败：{exc}") from exc
+
     def health(self) -> dict[str, Any]:
         return {
             "ok": not self._data_error,
@@ -950,6 +988,16 @@ def _handler_for(service: AramService):
                     return self._send(200, service.scan(body.get("champion"), debug=bool(body.get("debug"))))
                 if path == "/refresh":
                     return self._send(200, {"ok": True, "meta": service.refresh(str(body.get("url") or ""))})
+                if path == "/sync-latest":
+                    return self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "meta": service.sync_latest(
+                                accept_license=bool(body.get("accept_license"))
+                            ),
+                        },
+                    )
                 if path == "/overlay/start":
                     return self._send(200, service.start_overlay(persist=bool(body.get("persist"))))
                 if path == "/overlay/stop":

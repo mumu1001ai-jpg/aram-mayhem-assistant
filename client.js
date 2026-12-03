@@ -427,6 +427,9 @@ window.__ModuleLoader__.load({
       const [overlayOn, setOverlayOn] = useState(null)
       const [overlayBusy, setOverlayBusy] = useState(false)
       const [overlayError, setOverlayError] = useState('')
+      const [refreshing, setRefreshing] = useState(false)
+      const [refreshError, setRefreshError] = useState('')
+      const [refreshNote, setRefreshNote] = useState('')
       const scanRef = useRef(null)
       const scanningRef = useRef(false)
       const lastScanRef = useRef(0)
@@ -659,6 +662,35 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const syncLatest = async () => {
+        if (refreshing) return
+        if (!serviceOn) {
+          setRefreshError('请先启动本地服务，再更新统计数据')
+          return
+        }
+        const accepted = window.confirm(
+          '将从 czgreat/aramhex-data 下载最新海克斯大乱斗快照并重建本地缓存。\n\n'
+          + '数据协议：CC BY-NC 4.0，必须署名，禁止商业使用。是否继续？',
+        )
+        if (!accepted) return
+        setRefreshing(true)
+        setRefreshError('')
+        setRefreshNote('')
+        try {
+          const data = await post('/sync-latest', { accept_license: true }, 600000)
+          const info = data.meta || {}
+          setRefreshNote(`已更新到 ${info.patch || '最新'} · ${info.updated_label || ''}`)
+          try {
+            const next = await get('/snapshot', 8000)
+            setSnap(next)
+          } catch { /* 2s polling will refresh */ }
+        } catch (error) {
+          setRefreshError(String(error?.message || error))
+        } finally {
+          setRefreshing(false)
+        }
+      }
+
       const toggleOverlay = async () => {
         if (overlayBusy) return
         if (!serviceOn) {
@@ -789,6 +821,18 @@ window.__ModuleLoader__.load({
             h(Chip, { tone: lcu.connected ? 'green' : 'normal', title: lcu.error || undefined },
               `LCU ${lcu.connected ? '已连接' : '未连接'}`),
             h(Chip, null, phaseLabel),
+            h('button', {
+              type: 'button',
+              title: '从 AramHex 拉取最新快照并重建本地缓存（CC BY-NC 4.0）',
+              disabled: refreshing || !serviceOn,
+              onClick: syncLatest,
+              style: {
+                ...S.chip,
+                fontFamily: 'inherit', fontSize: 11.5,
+                cursor: refreshing || !serviceOn ? 'not-allowed' : 'pointer',
+                opacity: refreshing || !serviceOn ? .6 : 1,
+              },
+            }, refreshing ? '更新中…' : '更新数据'),
             serviceSwitch,
             h('button', {
               type: 'button',
@@ -829,6 +873,8 @@ window.__ModuleLoader__.load({
         loadError ? h('div', { style: S.error, role: 'alert', 'aria-live': 'polite' }, `服务暂时不可用：${loadError}`) : null,
         serviceError ? h('div', { style: S.error, role: 'alert', 'aria-live': 'polite' }, `本地服务：${serviceError}`) : null,
         overlayError ? h('div', { style: S.error, role: 'alert', 'aria-live': 'polite' }, `桌面图标：${overlayError}`) : null,
+        refreshError ? h('div', { style: S.error, role: 'alert', 'aria-live': 'polite' }, `数据更新：${refreshError}`) : null,
+        refreshNote ? h('div', { style: { ...S.muted, flexShrink: 0 } }, `数据更新：${refreshNote}`) : null,
         !lcu.connected && lcu.error
           ? h('div', { style: { ...S.muted, flexShrink: 0 } }, `LCU：${lcu.error}。仍可搜索英雄；进入对局后可手动扫描。`)
           : null,
