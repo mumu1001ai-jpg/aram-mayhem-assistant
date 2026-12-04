@@ -27,6 +27,7 @@ from PySide6.QtCore import (
     QPoint,
     QPropertyAnimation,
     QRectF,
+    QSize,
     Qt,
     QTimer,
     QUrl,
@@ -449,7 +450,7 @@ class FloatingOverlay(QWidget):
         self.tab = "champ"
         self.expanded = False
         self.scanning = False
-        self._scan_restore_pos: QPoint | None = None
+        self._scan_restore_state: tuple[bool, QPoint, QSize] | None = None
         self._expanded_at = 0.0
         self._signature: Any = None
         self._search_busy = False
@@ -532,11 +533,20 @@ class FloatingOverlay(QWidget):
     def _build_icon_page(self) -> QWidget:
         page = QWidget()
         page.setObjectName("Root")
-        layout = QVBoxLayout(page)
+        layout = QHBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
         self.icon = IconWidget(self)
         self.icon.clicked.connect(self.expand)
         layout.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignCenter)
+        self.scan_label = QLabel("扫描中…")
+        self.scan_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.scan_label.setStyleSheet(
+            "background: #101B2C; color: #E9D39A; border: 1px solid #C98B2B; "
+            "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: 600;"
+        )
+        self.scan_label.hide()
+        layout.addWidget(self.scan_label, 1, Qt.AlignmentFlag.AlignVCenter)
         return page
 
     def _build_panel_page(self) -> QWidget:
@@ -911,30 +921,49 @@ class FloatingOverlay(QWidget):
         self._rebuild(force=True)
 
     def _restore_after_scan(self) -> None:
-        if self._scan_restore_pos is None:
+        if self._scan_restore_state is None:
             return
-        position = self._scan_restore_pos
-        self._scan_restore_pos = None
-        self.move(position)
+        was_expanded, position, size = self._scan_restore_state
+        self._scan_restore_state = None
+        self.scan_label.hide()
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        if was_expanded:
+            self.expanded = False
+            self._apply_mode(True)
+            self.resize(size)
+            self.move(position)
+        else:
+            self._apply_mode(False)
+            self.resize(size)
+            self.move(position)
+        self.show()
         self.raise_()
         self._raise_topmost()
 
-    def _prepare_scan_window(self) -> None:
-        """Keep the client visible but move it below the augment title strip."""
+    def _enter_scan_mode(self) -> None:
+        """Hide the panel, show a compact scanning icon, and keep it visible."""
 
-        if not self.isVisible() or self._scan_restore_pos is not None:
+        if self._scan_restore_state is not None:
             return
+        self._scan_restore_state = (self.expanded, self.pos(), self.size())
+        self.expanded = False
+        self._hide_timer.stop()
+        self.stack.setCurrentIndex(0)
+        self.scan_label.setText("扫描中…")
+        self.scan_label.show()
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(420, 90)
+        self.resize(220, 68)
         screen = self.screen() or QApplication.primaryScreen()
-        if screen is None:
-            return
-        area = screen.availableGeometry()
-        # The default title strip ends around 43.5% of the screen height.  Put
-        # the panel just below it; on short screens the bottom is clipped, but
-        # the client remains visible and outside the OCR crop.
-        strip_bottom = area.top() + round(area.height() * 0.45)
-        target_y = strip_bottom + 8
-        self._scan_restore_pos = self.pos()
-        self.move(self.x(), target_y)
+        if screen is not None:
+            area = screen.availableGeometry()
+            # Keep the scanning pill above the augment title strip.
+            self.move(
+                area.left() + max(8, (area.width() - self.width()) // 2),
+                area.top() + 24,
+            )
+        self.setWindowOpacity(1.0)
         self.show()
         self.raise_()
         self._raise_topmost()
@@ -1281,9 +1310,9 @@ class FloatingOverlay(QWidget):
         self.scanning = True
         self.scan_error = ""
         self._rebuild(force=True)
-        # Keep the panel visible, but move it out of the game's title-strip
-        # area before the service takes its screenshot.
-        self._prepare_scan_window()
+        # Hide the panel behind a compact "扫描中…" icon so the OCR capture
+        # cannot see the client, while keeping the client visibly on screen.
+        self._enter_scan_mode()
         QTimer.singleShot(80, lambda: self._api.scan(champion, debug=debug))
         QTimer.singleShot(15000, self._restore_after_scan)
 
