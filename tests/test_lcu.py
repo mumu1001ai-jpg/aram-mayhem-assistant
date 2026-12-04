@@ -90,6 +90,18 @@ def test_lockfile_roots_include_non_c_drives(monkeypatch) -> None:
     assert Path("H:/Riot Games") in roots
 
 
+def test_manual_install_dir_is_used(tmp_path: Path) -> None:
+    install = tmp_path / "WeGameApps" / "英雄联盟"
+    lockfile = install / "Game" / "lockfile"
+    lockfile.parent.mkdir(parents=True)
+    lockfile.write_text("LeagueClient:9:52123:manual-token:https", encoding="utf-8")
+    connector = LCUConnector(install_dir=install)
+    found = connector._from_manual_path()
+    assert len(found) == 1
+    assert found[0].port == 52123
+    assert found[0].token == "manual-token"
+
+
 class FakeClient:
     def __init__(self) -> None:
         self.current_phase = "ChampSelect"

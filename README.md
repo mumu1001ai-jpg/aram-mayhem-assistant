@@ -244,6 +244,17 @@ ERR_PNPM_EPERM ... rename '...\node_modules\aram-mayhem-dsh_tmp_...'
 - 首次 OCR 加载模型需要时间，稍等再点「扫描当前海克斯」；
 - 检查服务日志 `logs/dsh-service.log`。
 
+### LCU 显示「未连接」
+
+客户端已经打开但仍显示未连接时，页面会显示 **手动配置客户端路径**：
+
+1. 点「浏览…」选择英雄联盟安装目录，或直接粘贴路径；
+2. 选择后自动保存并重连；
+3. 常见 WeGame 路径：`H:\WeGameApps\英雄联盟`；
+4. 路径会写入 `config/settings.json` 的 `lcu.install_dir`，下次启动继续使用。
+
+也支持直接选择安装目录里的 `lockfile` 文件。
+
 ### 数据太旧
 页面显示的是内置 16.23 快照，不是实时全服数据。运行 `scripts/sync_data.py` 或配置 `data.stats_url` 后使用 `aram_refresh`。
 

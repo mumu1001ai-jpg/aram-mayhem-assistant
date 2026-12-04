@@ -30,7 +30,8 @@
     "poll_interval": 1.0,
     "use_websocket": true,
     "reconnect_interval": 5.0,
-    "request_timeout": 3.0
+    "request_timeout": 3.0,
+    "install_dir": ""
   },
   "vision": {
     "enabled": true,

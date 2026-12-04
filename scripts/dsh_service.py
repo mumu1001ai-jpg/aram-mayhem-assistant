@@ -66,7 +66,7 @@ from src.lcu.listener import parse_champ_select, parse_queue_info
 log = logging.getLogger("aram-dsh-service")
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "0.5.5"
+VERSION = "0.5.6"
 IN_GAME_PHASES = {"InProgress", "Reconnect"}
 
 
@@ -254,7 +254,10 @@ class AramService:
         self.meta = self.repo.dataset_meta()
         self.epoch = 0
         self._summary_cache: dict[tuple[int, int, int], dict[str, Any]] = {}
-        self.connector = LCUConnector(timeout=lcu_timeout)
+        self.connector = LCUConnector(
+            timeout=lcu_timeout,
+            install_dir=self.settings.settings.lcu.install_dir or None,
+        )
         self._client: LCUClient | None = None
         self._client_key: tuple[int, str] | None = None
         self._summoner_name = ""
@@ -502,6 +505,85 @@ class AramService:
                     "error": str(exc),
                     "champ_select": _state_json(self._state),
                 }
+
+    def lcu_config(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "install_dir": self.settings.settings.lcu.install_dir,
+            "lcu": self._lcu_snapshot(),
+        }
+
+    def set_lcu_install_dir(self, value: str) -> dict[str, Any]:
+        raw = str(value or "").strip().strip('"')
+        path: Path | None = None
+        if raw:
+            path = Path(raw).expanduser()
+            try:
+                path = path.resolve()
+            except OSError as exc:
+                raise ServiceError(f"客户端路径无效：{exc}") from exc
+            if not path.exists():
+                raise ServiceError(f"客户端路径不存在：{path}")
+            if path.is_file() and path.name.casefold() != "lockfile":
+                raise ServiceError("请选择客户端安装目录，或直接选择其中的 lockfile 文件")
+        self.settings.settings.lcu.install_dir = str(path) if path else ""
+        self.settings.save()
+        with self._lcu_lock:
+            self._close_client()
+            self._state = None
+            self.connector = LCUConnector(
+                timeout=self.settings.settings.lcu.request_timeout,
+                install_dir=path,
+            )
+        return self.lcu_config()
+
+    @staticmethod
+    def pick_lcu_folder() -> str:
+        """Open a native Windows folder picker and return the selected path."""
+
+        if os.name != "nt":
+            raise ServiceError("当前平台不支持原生目录选择，请手动填写客户端路径")
+        script = r"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = '选择英雄联盟客户端安装目录'
+$dialog.ShowNewFolderButton = $false
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$owner.ShowInTaskbar = $false
+$owner.Opacity = 0
+$owner.StartPosition = 'CenterScreen'
+$owner.Show()
+try {
+  $result = $dialog.ShowDialog($owner)
+  if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+    Write-Output $dialog.SelectedPath
+  }
+} finally {
+  $owner.Close()
+  $dialog.Dispose()
+}
+"""
+        try:
+            completed = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-STA", "-Command", script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ServiceError("选择目录超时，请重试") from exc
+        except OSError as exc:
+            raise ServiceError(f"无法打开目录选择窗口：{exc}") from exc
+        selected = completed.stdout.strip().strip('"')
+        if completed.returncode != 0 and not selected:
+            raise ServiceError((completed.stderr or "目录选择已取消").strip()[-300:])
+        return selected
 
     def snapshot(self) -> dict[str, Any]:
         lcu = self._lcu_snapshot()
@@ -991,6 +1073,8 @@ def _handler_for(service: AramService):
                     return self._send(200, {"ok": True, **data})
                 if path == "/overlay/status":
                     return self._send(200, service.overlay_status())
+                if path == "/lcu/config":
+                    return self._send(200, service.lcu_config())
                 return self._send(404, {"ok": False, "error": "not found"})
             except Exception as exc:
                 log.exception("GET %s failed", path)
@@ -1023,6 +1107,10 @@ def _handler_for(service: AramService):
                         200,
                         service.set_wake_hotkey(bool(body.get("enabled"))),
                     )
+                if path == "/lcu/config":
+                    return self._send(200, service.set_lcu_install_dir(str(body.get("path") or "")))
+                if path == "/lcu/pick-folder":
+                    return self._send(200, {"ok": True, "path": service.pick_lcu_folder()})
                 return self._send(404, {"ok": False, "error": "not found"})
             except ServiceError as exc:
                 return self._send(400, {"ok": False, "error": str(exc)})

@@ -40,6 +40,7 @@ class LCUSettings:
     use_websocket: bool = True
     reconnect_interval: float = 5.0
     request_timeout: float = 3.0
+    install_dir: str = ""
 
 
 @dataclass

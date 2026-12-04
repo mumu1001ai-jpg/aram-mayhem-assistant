@@ -170,8 +170,9 @@ class LCUClient:
 
 
 class LCUConnector:
-    def __init__(self, *, timeout: float = 3.0) -> None:
+    def __init__(self, *, timeout: float = 3.0, install_dir: str | Path | None = None) -> None:
         self.timeout = timeout
+        self.install_dir = Path(install_dir).expanduser() if install_dir else None
         self._cached: LCUCredentials | None = None
         self._cached_at = 0.0
         self._lock = threading.RLock()
@@ -189,6 +190,7 @@ class LCUConnector:
         env = self._from_env()
         if env:
             candidates.append(env)
+        candidates.extend(self._from_manual_path())
         candidates.extend(self._from_processes())
         candidates.extend(self._from_common_lockfiles())
         seen: set[tuple[int, str]] = set()
@@ -226,6 +228,31 @@ class LCUConnector:
             return LCUCredentials(port=int(port), token=token, source="env")
         except ValueError:
             return None
+
+    def _from_manual_path(self) -> list[LCUCredentials]:
+        root = self.install_dir
+        if root is None:
+            return []
+        result: list[LCUCredentials] = []
+        try:
+            if not root.exists():
+                return result
+            candidates = [root] if root.is_file() else LCUConnector._lockfile_paths(root)
+            seen: set[Path] = set()
+            for path in candidates:
+                try:
+                    path = path.resolve()
+                    if path in seen or not path.is_file():
+                        continue
+                    seen.add(path)
+                    parsed = LCUConnector._parse_lockfile(path)
+                    if parsed:
+                        result.append(parsed)
+                except (OSError, PermissionError):
+                    continue
+        except OSError:
+            return result
+        return result
 
     @staticmethod
     def _from_processes() -> list[LCUCredentials]:

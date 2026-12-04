@@ -428,6 +428,10 @@ window.__ModuleLoader__.load({
       const [refreshing, setRefreshing] = useState(false)
       const [refreshError, setRefreshError] = useState('')
       const [refreshNote, setRefreshNote] = useState('')
+      const [lcuPath, setLcuPath] = useState('')
+      const [lcuPathBusy, setLcuPathBusy] = useState(false)
+      const [lcuPathError, setLcuPathError] = useState('')
+      const [lcuPathSaved, setLcuPathSaved] = useState(false)
       const lastScanRef = useRef(0)
       const myIdRef = useRef(0)
 
@@ -478,6 +482,17 @@ window.__ModuleLoader__.load({
       }, [serviceOn])
 
       useEffect(() => {
+        if (!serviceOn) return
+        let alive = true
+        get('/lcu/config', 6000)
+          .then(data => {
+            if (alive) setLcuPath(data.install_dir || '')
+          })
+          .catch(() => { /* path card will stay empty */ })
+        return () => { alive = false }
+      }, [serviceOn])
+
+      useEffect(() => {
         if (!serviceOn) {
           setSnap(null)
           setLoadError('')
@@ -519,6 +534,50 @@ window.__ModuleLoader__.load({
 
       const active = preview || snap?.my_champion || null
       const lcu = snap?.lcu || {}
+
+      const saveLcuPath = async (value = lcuPath) => {
+        if (lcuPathBusy || !serviceOn) return
+        setLcuPathBusy(true)
+        setLcuPathError('')
+        setLcuPathSaved(false)
+        try {
+          const data = await post('/lcu/config', { path: value }, 20000)
+          setLcuPath(data.install_dir || value)
+          setLcuPathSaved(true)
+          try {
+            const next = await get('/snapshot', 8000)
+            setSnap(next)
+          } catch { /* snapshot polling will catch up */ }
+        } catch (error) {
+          setLcuPathError(String(error?.message || error))
+        } finally {
+          setLcuPathBusy(false)
+        }
+      }
+
+      const pickLcuPath = async () => {
+        if (lcuPathBusy || !serviceOn) return
+        setLcuPathBusy(true)
+        setLcuPathError('')
+        setLcuPathSaved(false)
+        try {
+          const data = await post('/lcu/pick-folder', {}, 190000)
+          if (data.path) {
+            setLcuPath(data.path)
+            const saved = await post('/lcu/config', { path: data.path }, 20000)
+            setLcuPath(saved.install_dir || data.path)
+            setLcuPathSaved(true)
+            try {
+              const next = await get('/snapshot', 8000)
+              setSnap(next)
+            } catch { /* snapshot polling will catch up */ }
+          }
+        } catch (error) {
+          setLcuPathError(String(error?.message || error))
+        } finally {
+          setLcuPathBusy(false)
+        }
+      }
 
       const doSearch = async () => {
         const q = search.trim()
@@ -864,6 +923,35 @@ window.__ModuleLoader__.load({
         refreshNote ? h('div', { style: { ...S.muted, flexShrink: 0 } }, `数据更新：${refreshNote}`) : null,
         !lcu.connected && lcu.error
           ? h('div', { style: { ...S.muted, flexShrink: 0 } }, `LCU：${lcu.error}。仍可搜索英雄；进入对局后可手动扫描。`)
+          : null,
+        !lcu.connected && serviceOn
+          ? h('div', { style: { ...S.card, padding: '9px 11px', flexShrink: 0 } },
+              h('div', { style: { ...S.row, gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
+                h('div', { style: { fontWeight: 650, minWidth: 110 } }, '手动配置客户端路径'),
+                h('input', {
+                  style: { ...S.input, flex: 1, minWidth: 220 },
+                  value: lcuPath,
+                  placeholder: '例如 H:\\WeGameApps\\英雄联盟',
+                  'aria-label': '英雄联盟客户端安装路径',
+                  onChange: event => { setLcuPath(event.target.value); setLcuPathSaved(false) },
+                  onKeyDown: event => { if (event.key === 'Enter') saveLcuPath() },
+                }),
+                h('button', {
+                  style: S.btn,
+                  type: 'button',
+                  disabled: lcuPathBusy,
+                  onClick: pickLcuPath,
+                }, lcuPathBusy ? '选择中…' : '浏览…'),
+                h('button', {
+                  style: S.primary,
+                  type: 'button',
+                  disabled: lcuPathBusy,
+                  onClick: () => saveLcuPath(),
+                }, lcuPathBusy ? '保存中…' : '保存并重连')),
+              h('div', { style: { ...S.muted, fontSize: 11.5, marginTop: 4 } },
+                '客户端已打开但仍提示未连接时，选择英雄联盟安装目录（WeGame 例如 H:\\WeGameApps\\英雄联盟）。选择后会自动保存。'),
+              lcuPathError ? h('div', { style: { ...S.error, marginTop: 4 } }, lcuPathError) : null,
+              lcuPathSaved ? h('div', { style: { ...S.muted, marginTop: 4, color: 'var(--dsw-alias-text-positive, #2F9E62)' } }, '路径已保存。') : null)
           : null,
         lcu.connected && !lcu.is_mayhem && lcu.queue_id
           ? h('div', { style: S.banner }, `当前队列：${lcu.queue_name || lcu.queue_id}。海斗统计仅供参考。`)
