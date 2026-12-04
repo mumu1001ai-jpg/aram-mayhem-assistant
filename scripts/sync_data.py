@@ -14,6 +14,8 @@ import base64
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -30,6 +32,7 @@ from scripts.build_seed import build_dataset, write_dataset
 from src.core.paths import PROJECT_ROOT
 
 RAW_BASE = "https://raw.githubusercontent.com/czgreat/aramhex-data/main"
+FASTLY_BASE = "https://fastly.jsdelivr.net/gh/czgreat/aramhex-data@main"
 LATEST_URL = f"{RAW_BASE}/latest.json"
 GITHUB_API = "https://api.github.com/repos/czgreat/aramhex-data"
 FILES = (
@@ -50,12 +53,55 @@ LICENSE_TEXT = """
 """.strip()
 
 
+_TOKEN_CACHE: tuple[float, str] = (0.0, "")
+
+
+def _git_credential_token() -> str:
+    """Read the locally configured GitHub token without showing a prompt."""
+
+    global _TOKEN_CACHE
+    cached_at, cached = _TOKEN_CACHE
+    if cached and time.time() - cached_at < 1800:
+        return cached
+    candidates = [
+        shutil.which("git"),
+        str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "mingit-gcm" / "cmd" / "git.exe"),
+        str(Path(os.environ.get("ProgramFiles", "")) / "Git" / "cmd" / "git.exe"),
+    ]
+    for git in candidates:
+        if not git or not Path(git).is_file():
+            continue
+        try:
+            completed = subprocess.run(
+                [git, "credential", "fill"],
+                input="protocol=https\nhost=github.com\n\n",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                check=False,
+            )
+            for line in completed.stdout.splitlines():
+                if line.startswith("password="):
+                    token = line.split("=", 1)[1].strip()
+                    if token:
+                        _TOKEN_CACHE = (time.time(), token)
+                        return token
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return ""
+
+
 def _github_headers() -> dict[str, str]:
     headers = {
         "User-Agent": "ARAM-Mayhem-Assistant/0.1",
         "Accept": "application/vnd.github+json",
     }
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if not token:
+        token = _git_credential_token()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers
@@ -108,12 +154,24 @@ def _download(
         raw_error = exc
         if not github_path:
             raise
+        # jsDelivr's Fastly edge is reachable in some networks where raw
+        # GitHub is reset, but its package size limit can reject large repos.
         try:
-            content = _github_api_file(github_path, timeout=timeout)
-        except Exception as api_exc:
-            raise RuntimeError(
-                f"下载失败（raw: {type(raw_error).__name__}; API: {api_exc}）"
-            ) from api_exc
+            cdn_response = requests.get(
+                f"{FASTLY_BASE}/{quote(github_path, safe='/')}",
+                timeout=min(timeout, 30.0),
+                headers={"User-Agent": "ARAM-Mayhem-Assistant/0.1"},
+            )
+            cdn_response.raise_for_status()
+            content = cdn_response.content
+        except requests.RequestException as cdn_exc:
+            try:
+                content = _github_api_file(github_path, timeout=timeout)
+            except Exception as api_exc:
+                raise RuntimeError(
+                    f"下载失败（raw: {type(raw_error).__name__}; "
+                    f"CDN: {type(cdn_exc).__name__}; API: {api_exc}）"
+                ) from api_exc
     target.write_bytes(content)
     return content
 
