@@ -449,7 +449,7 @@ class FloatingOverlay(QWidget):
         self.tab = "champ"
         self.expanded = False
         self.scanning = False
-        self._scan_hidden = False
+        self._scan_restore_pos: QPoint | None = None
         self._expanded_at = 0.0
         self._signature: Any = None
         self._search_busy = False
@@ -911,9 +911,30 @@ class FloatingOverlay(QWidget):
         self._rebuild(force=True)
 
     def _restore_after_scan(self) -> None:
-        if not self._scan_hidden:
+        if self._scan_restore_pos is None:
             return
-        self._scan_hidden = False
+        position = self._scan_restore_pos
+        self._scan_restore_pos = None
+        self.move(position)
+        self.raise_()
+        self._raise_topmost()
+
+    def _prepare_scan_window(self) -> None:
+        """Keep the client visible but move it below the augment title strip."""
+
+        if not self.isVisible() or self._scan_restore_pos is not None:
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        # The default title strip ends around 43.5% of the screen height.  Put
+        # the panel just below it; on short screens the bottom is clipped, but
+        # the client remains visible and outside the OCR crop.
+        strip_bottom = area.top() + round(area.height() * 0.45)
+        target_y = strip_bottom + 8
+        self._scan_restore_pos = self.pos()
+        self.move(self.x(), target_y)
         self.show()
         self.raise_()
         self._raise_topmost()
@@ -1118,7 +1139,7 @@ class FloatingOverlay(QWidget):
         info.addWidget(_label(c.get("name", ""), "Section"))
         info.addWidget(_label(f"当前英雄 · 胜率 {c.get('win_rate_label', '--')} · {c.get('tier', '--')}", "Muted"))
         layout.addLayout(info, 1)
-        button = QPushButton("扫描当前海克斯")
+        button = QPushButton("扫描中…" if self.scanning else "扫描当前海克斯")
         button.setObjectName("Gold")
         button.setEnabled(not self.scanning)
         button.clicked.connect(self._scan)
@@ -1260,15 +1281,11 @@ class FloatingOverlay(QWidget):
         self.scanning = True
         self.scan_error = ""
         self._rebuild(force=True)
-        # The overlay is topmost and would otherwise be part of the captured
-        # title strip. Hide it for the capture, then restore it with results.
-        if self.isVisible():
-            self._scan_hidden = True
-            self.hide()
-            QTimer.singleShot(350, lambda: self._api.scan(champion, debug=debug))
-            QTimer.singleShot(15000, self._restore_after_scan)
-        else:
-            self._api.scan(champion, debug=debug)
+        # Keep the panel visible, but move it out of the game's title-strip
+        # area before the service takes its screenshot.
+        self._prepare_scan_window()
+        QTimer.singleShot(80, lambda: self._api.scan(champion, debug=debug))
+        QTimer.singleShot(15000, self._restore_after_scan)
 
     def _poll_f9(self) -> None:
         if os.name != "nt":

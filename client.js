@@ -9,7 +9,6 @@ window.__ModuleLoader__.load({
     // file:// page falls back to the loopback service, which allows null origin.
     const API = location.protocol === 'file:' ? 'http://127.0.0.1:8123' : '/aram-api'
     const CONTROL = '/aram-control'
-    const AUTO_KEY = 'dsh.aram-mayhem.auto-scan.v1'
     const TABS = [
       { id: 'champ', label: '选人' },
       { id: 'augment', label: '推荐海克斯' },
@@ -414,11 +413,6 @@ window.__ModuleLoader__.load({
       const [detected, setDetected] = useState([])
       const [evals, setEvals] = useState([])
       const [scanError, setScanError] = useState('')
-      const [scanning, setScanning] = useState(false)
-      const [scanCountdown, setScanCountdown] = useState(0)
-      const [autoScan, setAutoScan] = useState(() => {
-        try { return localStorage.getItem(AUTO_KEY) === '1' } catch { return false }
-      })
       const [scanAt, setScanAt] = useState(0)
       const [serviceWait, setServiceWait] = useState(false)
       const [serviceOn, setServiceOn] = useState(null)
@@ -434,8 +428,6 @@ window.__ModuleLoader__.load({
       const [refreshing, setRefreshing] = useState(false)
       const [refreshError, setRefreshError] = useState('')
       const [refreshNote, setRefreshNote] = useState('')
-      const scanRef = useRef(null)
-      const scanningRef = useRef(false)
       const lastScanRef = useRef(0)
       const myIdRef = useRef(0)
 
@@ -525,62 +517,8 @@ window.__ModuleLoader__.load({
         }
       }, [myId])
 
-      useEffect(() => {
-        try { localStorage.setItem(AUTO_KEY, autoScan ? '1' : '0') } catch { /* ignore */ }
-      }, [autoScan])
-
       const active = preview || snap?.my_champion || null
-      const scanChampionId = snap?.my_champion?.champion?.id || myId || active?.champion?.id || null
       const lcu = snap?.lcu || {}
-      const canScan = !!lcu.in_game || lcu.phase === 'InProgress' || lcu.phase === 'Reconnect'
-
-      const runScan = async (championOverride, { delayMs = 0 } = {}) => {
-        if (scanningRef.current) return
-        scanningRef.current = true
-        if (delayMs > 0) {
-          // The DSH page covers the game while it is focused.  Give the user
-          // time to switch back to the game before the service captures the
-          // screen; otherwise the title strip contains the DSH page itself.
-          for (let remaining = Math.ceil(delayMs / 1000); remaining > 0; remaining -= 1) {
-            setScanCountdown(remaining)
-            await new Promise(resolve => setTimeout(resolve, 1000))
-          }
-          setScanCountdown(0)
-        }
-        setScanning(true)
-        setScanError('')
-        try {
-          const body = { champion: championOverride || scanChampionId || undefined }
-          const data = await post('/scan', body)
-          if (!data.ok) {
-            setScanError(data.error || '识别失败')
-            setDetected([])
-            setEvals([])
-            return
-          }
-          setDetected(data.matches || [])
-          setEvals(data.evaluations || [])
-          if (!(data.matches || []).length && data.warning) setScanError(data.warning)
-          setScanAt(data.at || Date.now() / 1000)
-          lastScanRef.current = data.at || Date.now() / 1000
-        } catch (error) {
-          setScanError(String(error?.message || error))
-        } finally {
-          scanningRef.current = false
-          setScanning(false)
-        }
-      }
-      scanRef.current = runScan
-
-      useEffect(() => {
-        if (!autoScan || !canScan || tab !== 'augment') return
-        const timer = setInterval(() => {
-          // If the DSH page is focused it covers the game; a capture would only
-          // see DSH text.  Skip automatic scans until the game is in front.
-          if (!scanningRef.current && !document.hasFocus()) scanRef.current?.(scanChampionId)
-        }, 6000)
-        return () => clearInterval(timer)
-      }, [autoScan, canScan, scanChampionId, tab])
 
       const doSearch = async () => {
         const q = search.trim()
@@ -984,28 +922,8 @@ window.__ModuleLoader__.load({
                         h('div', { style: S.muted }, active
                           ? `${active.champion.title || ''} · 胜率 ${active.champion.win_rate_label} · ${active.champion.tier}`
                           : '先选择英雄，或等待 LCU 选人')),
-                      h('label', {
-                        style: { ...S.row, gap: 5, fontSize: 11.5, opacity: .75, cursor: 'pointer' },
-                        title: '仅在本页签打开时，每 6 秒扫描一次游戏客户区',
-                      },
-                        h('input', {
-                          type: 'checkbox', checked: autoScan,
-                          onChange: event => setAutoScan(event.target.checked),
-                        }), '自动扫描 6s'),
-                      h('button', {
-                        style: { ...S.primary, opacity: scanning ? .55 : 1 },
-                        disabled: scanning,
-                        onClick: () => runScan(scanChampionId, { delayMs: 3000 }),
-                        title: '点击后 3 秒再截图，请在这 3 秒内切回游戏画面并让海克斯卡片保持可见',
-                      }, scanCountdown ? `请切回游戏 ${scanCountdown}` : scanning ? '识别中…' : '扫描（3秒后）'))),
-                  h('div', { style: { ...S.muted, marginTop: 6, fontSize: 11.5 } },
-                    '扫描会先倒计时 3 秒：请在这 3 秒内切回游戏，并让海克斯卡片保持可见。DSH 窗口盖住游戏时只能OCR到DSH页面。'),
-                  scanError ? h('div', { style: S.error, role: 'alert', 'aria-live': 'polite' }, scanError) : null,
-                  !canScan
-                    ? h('div', { style: { ...S.card, padding: 16, ...S.muted } },
-                        '进入对局后，海克斯三选一出现时可扫描当前卡片；即使 LCU 未连接，也可以手动扫描。'
-                        + '建议使用无边框/窗口化；首次 OCR 会加载本地模型，只读取游戏客户区。')
-                    : null,
+                       h('div', { style: { ...S.muted, marginTop: 6, fontSize: 11.5 } },
+                         '请在海斗桌面客户端 → 海克斯 → 点击「扫描当前海克斯」。扫描时客户端保持显示，识别会忽略客户端区域。'))),
                   evals.length
                     ? h(React.Fragment, null,
                         h('div', { style: S.section },
