@@ -449,6 +449,7 @@ class FloatingOverlay(QWidget):
         self.tab = "champ"
         self.expanded = False
         self.scanning = False
+        self._scan_hidden = False
         self._expanded_at = 0.0
         self._signature: Any = None
         self._search_busy = False
@@ -893,6 +894,7 @@ class FloatingOverlay(QWidget):
 
     def _on_scan(self, data: dict[str, Any]) -> None:
         self.scanning = False
+        self._restore_after_scan()
         self._rebuild(force=True)
         if not data.get("ok"):
             self.scan_error = str(data.get("error") or "识别失败")
@@ -904,8 +906,17 @@ class FloatingOverlay(QWidget):
 
     def _on_scan_error(self, message: str) -> None:
         self.scanning = False
+        self._restore_after_scan()
         self.scan_error = message
         self._rebuild(force=True)
+
+    def _restore_after_scan(self) -> None:
+        if not self._scan_hidden:
+            return
+        self._scan_hidden = False
+        self.show()
+        self.raise_()
+        self._raise_topmost()
 
     def _on_champion(self, data: dict[str, Any]) -> None:
         self._search_busy = False
@@ -1249,7 +1260,15 @@ class FloatingOverlay(QWidget):
         self.scanning = True
         self.scan_error = ""
         self._rebuild(force=True)
-        self._api.scan(champion, debug=debug)
+        # The overlay is topmost and would otherwise be part of the captured
+        # title strip. Hide it for the capture, then restore it with results.
+        if self.isVisible():
+            self._scan_hidden = True
+            self.hide()
+            QTimer.singleShot(350, lambda: self._api.scan(champion, debug=debug))
+            QTimer.singleShot(15000, self._restore_after_scan)
+        else:
+            self._api.scan(champion, debug=debug)
 
     def _poll_f9(self) -> None:
         if os.name != "nt":
