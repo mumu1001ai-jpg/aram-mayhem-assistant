@@ -66,7 +66,7 @@ from src.lcu.listener import parse_champ_select, parse_queue_info
 log = logging.getLogger("aram-dsh-service")
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "0.5.7"
+VERSION = "0.5.8"
 IN_GAME_PHASES = {"InProgress", "Reconnect"}
 
 

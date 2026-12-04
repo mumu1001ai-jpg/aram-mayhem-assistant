@@ -1,6 +1,6 @@
 {
   "name": "aram-mayhem-dsh",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "type": "module",
   "description": "ARAM: Mayhem companion for DSH: an on-demand local service, screen-top desktop icon, sidebar page with LCU state, champion/augment statistics, builds and screen OCR, with nine agent tools.",
   "license": "MIT",
@@ -39,6 +39,9 @@
     "assets/icon-180.png",
     "scripts/dsh_service.py",
     "scripts/desktop_overlay.py",
+    "scripts/sync_data.py",
+    "scripts/build_seed.py",
+    "scripts/__init__.py",
     "src",
     "data/seed_16.23.json",
     "data/README.md",
