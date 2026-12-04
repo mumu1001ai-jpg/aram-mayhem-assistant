@@ -15,6 +15,7 @@ import math
 import os
 import sys
 import time
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -78,6 +79,23 @@ def _enable_dpi_awareness() -> None:
 
 
 log = logging.getLogger("aram-overlay")
+
+
+class _KbdLlHookStruct(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", ctypes.c_uint32),
+        ("scanCode", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+_WH_KEYBOARD_LL = 13
+_WM_KEYDOWN = 0x0100
+_WM_KEYUP = 0x0101
+_WM_SYSKEYDOWN = 0x0104
+_WM_SYSKEYUP = 0x0105
 
 TIER_COLORS = {"T0": "#D9B86C", "T1": "#5BD2C0", "T2": "#7FA6D9", "T3": "#8895A8"}
 TIER_BG = {"T0": "#2A2315", "T1": "#112924", "T2": "#152238", "T3": "#1B2330"}
@@ -523,8 +541,12 @@ class FloatingOverlay(QWidget):
         self._wake_timer = QTimer(self)
         self._wake_timer.setInterval(80)
         self._wake_timer.timeout.connect(self._poll_wake_hotkey)
-        self._wake_timer.start()
+        self._keyboard_hook = None
+        self._keyboard_hook_proc = None
+        self._registered_hotkeys: dict[int, str] = {}
+        self._registered_signature: tuple[Any, ...] | None = None
         self._reload_hotkey_config(force=True)
+        QTimer.singleShot(100, self._sync_hotkey_registration)
         QTimer.singleShot(120, self._api.get_snapshot)
         if start_expanded:
             QTimer.singleShot(200, self.expand)
@@ -858,6 +880,14 @@ class FloatingOverlay(QWidget):
     def closeEvent(self, event):
         self._save_position()
         self._poll.stop()
+        self._wake_timer.stop()
+        if self._keyboard_hook:
+            try:
+                ctypes.windll.user32.UnhookWindowsHookEx(self._keyboard_hook)
+            except OSError:
+                pass
+            self._keyboard_hook = None
+            self._keyboard_hook_proc = None
         if self.persist_pref:
             try:
                 pref = self.root / "config" / "overlay_pref.json"
@@ -1352,6 +1382,75 @@ class FloatingOverlay(QWidget):
                 self._scan_down = False
         except (OSError, ValueError, TypeError):
             log.debug("could not read wake hotkey config", exc_info=True)
+        self._sync_hotkey_registration()
+
+    def _sync_hotkey_registration(self) -> None:
+        if os.name != "nt":
+            return
+        signature = (
+            self._wake_enabled,
+            self._wake_hotkey,
+            self._scan_hotkey,
+            int(self.winId()) if self.isVisible() else 0,
+        )
+        if signature == self._registered_signature:
+            return
+        self._registered_signature = signature
+        user32 = ctypes.windll.user32
+        hwnd = int(self.winId())
+        for hotkey_id in list(self._registered_hotkeys):
+            try:
+                user32.UnregisterHotKey(hwnd, hotkey_id)
+            except OSError:
+                pass
+        self._registered_hotkeys.clear()
+        if not self._wake_enabled or not hwnd:
+            self._wake_timer.stop()
+            return
+        mod_bits = {"alt": 0x0001, "ctrl": 0x0002, "shift": 0x0004, "win": 0x0008}
+        jobs = (
+            (0xA201, "wake", self._wake_mods, self._wake_vk),
+            (0xA202, "scan", self._scan_mods, self._scan_vk),
+        )
+        success = 0
+        for hotkey_id, action, mods, vk in jobs:
+            flags = 0x4000  # MOD_NOREPEAT
+            for name in mods:
+                flags |= mod_bits.get(name, 0)
+            if not mods or not vk:
+                continue
+            try:
+                ok = bool(user32.RegisterHotKey(hwnd, hotkey_id, flags, vk))
+            except OSError:
+                ok = False
+            if ok:
+                self._registered_hotkeys[hotkey_id] = action
+                success += 1
+            else:
+                log.warning("could not register hotkey %s", action)
+        if success:
+            self._wake_timer.stop()
+            log.info("registered global hotkeys: %s", sorted(self._registered_hotkeys.values()))
+        else:
+            # Last-resort fallback for systems where RegisterHotKey is blocked.
+            self._wake_timer.start()
+            log.info("RegisterHotKey unavailable; polling fallback active")
+
+    def nativeEvent(self, event_type, message):
+        if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            try:
+                msg = ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents
+                if msg.message == 0x0312:  # WM_HOTKEY
+                    action = self._registered_hotkeys.get(int(msg.wParam))
+                    if action == "wake":
+                        self.wake_center()
+                        return True, 0
+                    if action == "scan":
+                        self._trigger_scan_hotkey()
+                        return True, 0
+            except Exception:
+                log.debug("native hotkey event handling failed", exc_info=True)
+        return super().nativeEvent(event_type, message)
 
     @staticmethod
     def _parse_hotkey(value: str) -> tuple[set[str], int]:
@@ -1390,6 +1489,80 @@ class FloatingOverlay(QWidget):
         if any(value for name, value in expected.items() if name not in mods):
             return False
         return key
+
+    def _install_keyboard_hook(self) -> None:
+        if os.name != "nt" or self._keyboard_hook is not None:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+            kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+            module = kernel32.GetModuleHandleW(None)
+            proc_type = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t, ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p
+            )
+            self._keyboard_hook_proc = proc_type(self._keyboard_proc)
+            user32.SetWindowsHookExW.restype = ctypes.c_void_p
+            user32.SetWindowsHookExW.argtypes = [
+                ctypes.c_int, proc_type, ctypes.c_void_p, ctypes.c_uint32
+            ]
+            user32.CallNextHookEx.restype = ctypes.c_ssize_t
+            user32.CallNextHookEx.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t, ctypes.c_void_p
+            ]
+            user32.UnhookWindowsHookEx.restype = ctypes.c_bool
+            user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+            self._keyboard_hook = user32.SetWindowsHookExW(
+                _WH_KEYBOARD_LL, self._keyboard_hook_proc, module, 0
+            )
+        except Exception:
+            self._keyboard_hook = None
+        if self._keyboard_hook:
+            self._wake_timer.stop()
+            log.info("global keyboard hook installed")
+        else:
+            self._wake_timer.start()
+            log.info("global keyboard hook unavailable; polling fallback active")
+
+    def _keyboard_proc(self, n_code, w_param, l_param):
+        try:
+            if n_code == 0 and self._wake_enabled:
+                data = ctypes.cast(l_param, ctypes.POINTER(_KbdLlHookStruct)).contents
+                vk = int(data.vkCode)
+                if w_param in (_WM_KEYDOWN, _WM_SYSKEYDOWN):
+                    if (
+                        vk == self._wake_vk
+                        and not self._wake_down
+                        and self._combo_pressed(self._wake_mods, self._wake_vk)
+                    ):
+                        self._wake_down = True
+                        QTimer.singleShot(0, self.wake_center)
+                    elif (
+                        vk == self._scan_vk
+                        and not self._scan_down
+                        and self._combo_pressed(self._scan_mods, self._scan_vk)
+                    ):
+                        self._scan_down = True
+                        QTimer.singleShot(0, self._trigger_scan_hotkey)
+                elif w_param in (_WM_KEYUP, _WM_SYSKEYUP):
+                    if vk == self._wake_vk:
+                        self._wake_down = False
+                    elif vk == self._scan_vk:
+                        self._scan_down = False
+        except Exception:
+            log.debug("keyboard hook callback failed", exc_info=True)
+        try:
+            return ctypes.windll.user32.CallNextHookEx(
+                self._keyboard_hook, n_code, w_param, l_param
+            )
+        except Exception:
+            return 0
+
+    def _trigger_scan_hotkey(self) -> None:
+        if not self.expanded:
+            self.wake_center()
+        self._scan()
 
     def _poll_wake_hotkey(self) -> None:
         if os.name != "nt":
