@@ -504,6 +504,25 @@ class FloatingOverlay(QWidget):
         self._f9_timer.setInterval(80)
         self._f9_timer.timeout.connect(self._poll_f9)
         self._f9_timer.start()
+        self._wake_enabled = False
+        self._wake_hotkey = "Shift+Q"
+        self._wake_mods: set[str] = {"shift"}
+        self._wake_vk = 0x51
+        self._wake_down = False
+        self._scan_hotkey = "Shift+W"
+        self._scan_mods: set[str] = {"shift"}
+        self._scan_vk = 0x57
+        self._scan_down = False
+        self._hotkey_mtime = 0.0
+        self._hotkey_timer = QTimer(self)
+        self._hotkey_timer.setInterval(1500)
+        self._hotkey_timer.timeout.connect(self._reload_hotkey_config)
+        self._hotkey_timer.start()
+        self._wake_timer = QTimer(self)
+        self._wake_timer.setInterval(80)
+        self._wake_timer.timeout.connect(self._poll_wake_hotkey)
+        self._wake_timer.start()
+        self._reload_hotkey_config(force=True)
         QTimer.singleShot(120, self._api.get_snapshot)
         if start_expanded:
             QTimer.singleShot(200, self.expand)
@@ -1242,6 +1261,113 @@ class FloatingOverlay(QWidget):
         if down and not self._f9_down:
             self._scan(debug=True)
         self._f9_down = down
+
+    def _reload_hotkey_config(self, *, force: bool = False) -> None:
+        path = self.root / "config" / "settings.json"
+        try:
+            mtime = path.stat().st_mtime
+            if not force and mtime == self._hotkey_mtime:
+                return
+            self._hotkey_mtime = mtime
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            hotkeys = raw.get("hotkeys") if isinstance(raw, dict) else {}
+            if not isinstance(hotkeys, dict):
+                hotkeys = {}
+            self._wake_enabled = bool(hotkeys.get("wake_overlay_enabled", False))
+            self._wake_hotkey = str(hotkeys.get("wake_overlay", "Shift+Q") or "Shift+Q")
+            self._scan_hotkey = str(hotkeys.get("scan_augments_hotkey", "Shift+W") or "Shift+W")
+            mods, vk = self._parse_hotkey(self._wake_hotkey)
+            self._wake_mods = mods
+            self._wake_vk = vk
+            mods, vk = self._parse_hotkey(self._scan_hotkey)
+            self._scan_mods = mods
+            self._scan_vk = vk
+            if not self._wake_enabled:
+                self._wake_down = False
+                self._scan_down = False
+        except (OSError, ValueError, TypeError):
+            log.debug("could not read wake hotkey config", exc_info=True)
+
+    @staticmethod
+    def _parse_hotkey(value: str) -> tuple[set[str], int]:
+        mods: set[str] = set()
+        vk = 0
+        names = {
+            "ALT": "alt", "CTRL": "ctrl", "CONTROL": "ctrl",
+            "SHIFT": "shift", "WIN": "win", "WINDOWS": "win",
+        }
+        for token in str(value).upper().replace(" ", "").split("+"):
+            if token in names:
+                mods.add(names[token])
+            elif len(token) == 1 and token.isalnum():
+                vk = ord(token)
+            elif token.startswith("F") and token[1:].isdigit():
+                number = int(token[1:])
+                if 1 <= number <= 24:
+                    vk = 0x70 + number - 1
+        return mods, vk
+
+    def _combo_pressed(self, mods: set[str], vk: int) -> bool:
+        if not vk:
+            return False
+        try:
+            u = ctypes.windll.user32
+            alt = bool(u.GetAsyncKeyState(0x12) & 0x8000)
+            ctrl = bool(u.GetAsyncKeyState(0x11) & 0x8000)
+            shift = bool(u.GetAsyncKeyState(0x10) & 0x8000)
+            win = bool(u.GetAsyncKeyState(0x5B) & 0x8000) or bool(u.GetAsyncKeyState(0x5C) & 0x8000)
+            key = bool(u.GetAsyncKeyState(vk) & 0x8000)
+        except OSError:
+            return False
+        expected = {"alt": alt, "ctrl": ctrl, "shift": shift, "win": win}
+        if not all(expected[name] for name in mods):
+            return False
+        if any(value for name, value in expected.items() if name not in mods):
+            return False
+        return key
+
+    def _poll_wake_hotkey(self) -> None:
+        if os.name != "nt":
+            return
+        if not self._wake_enabled:
+            self._wake_down = False
+            self._scan_down = False
+            return
+        wake_down = self._combo_pressed(self._wake_mods, self._wake_vk)
+        if wake_down and not self._wake_down:
+            self.wake_center()
+        self._wake_down = wake_down
+        scan_down = self._combo_pressed(self._scan_mods, self._scan_vk)
+        if scan_down and not self._scan_down:
+            if not self.expanded:
+                self.wake_center()
+            self._scan()
+        self._scan_down = scan_down
+
+    def wake_center(self) -> None:
+        """Wake the expanded panel and center it on the current screen."""
+
+        self._hide_timer.stop()
+        if self._icon_animation is not None:
+            self._icon_animation.stop()
+            self._icon_animation = None
+        if not self.expanded:
+            self._apply_mode(True)
+        self.setWindowOpacity(1.0)
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = area.left() + max(0, (area.width() - self.width()) // 2)
+            y = area.top() + max(0, (area.height() - self.height()) // 2)
+            self.move(x, y)
+        self.show()
+        self.raise_()
+        self._raise_topmost()
+        try:
+            ctypes.windll.user32.SetForegroundWindow(int(self.winId()))
+        except (OSError, ValueError):
+            pass
+        self.activateWindow()
 
     def _search_champion(self) -> None:
         if self._search_busy:

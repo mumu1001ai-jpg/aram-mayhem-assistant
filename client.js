@@ -427,6 +427,10 @@ window.__ModuleLoader__.load({
       const [overlayOn, setOverlayOn] = useState(null)
       const [overlayBusy, setOverlayBusy] = useState(false)
       const [overlayError, setOverlayError] = useState('')
+      const [wakeHotkeyOn, setWakeHotkeyOn] = useState(false)
+      const [wakeHotkeyName, setWakeHotkeyName] = useState('Shift+Q')
+      const [scanHotkeyName, setScanHotkeyName] = useState('Shift+W')
+      const [wakeHotkeyBusy, setWakeHotkeyBusy] = useState(false)
       const [refreshing, setRefreshing] = useState(false)
       const [refreshError, setRefreshError] = useState('')
       const [refreshNote, setRefreshNote] = useState('')
@@ -468,6 +472,9 @@ window.__ModuleLoader__.load({
             const data = await get('/overlay/status', 4000)
             if (!alive) return
             setOverlayOn(!!data.running)
+            setWakeHotkeyOn(!!data.wake_hotkey)
+            setWakeHotkeyName(data.wake_hotkey_name || 'Shift+Q')
+            setScanHotkeyName(data.scan_hotkey_name || 'Shift+W')
             setOverlayError(data.pyside === false ? '缺少 PySide6，无法启动桌面图标' : '')
           } catch {
             if (alive) setOverlayOn(false)
@@ -691,6 +698,29 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const toggleWakeHotkey = async () => {
+        if (wakeHotkeyBusy || !serviceOn) return
+        const turningOn = !wakeHotkeyOn
+        if (turningOn) {
+          const accepted = window.confirm(
+            `${wakeHotkeyName} 唤醒 / ${scanHotkeyName} 扫描，与《英雄联盟》默认的 Shift+技能“带指示器快捷施法”冲突：\n`
+            + `按下 ${wakeHotkeyName} 或 ${scanHotkeyName} 时，游戏仍会施放对应技能，同时海斗助手会唤醒或扫描。\n\n`
+            + '如果常用 Shift+技能施法，建议不要开启。仍要开启吗？',
+          )
+          if (!accepted) return
+        }
+        setWakeHotkeyBusy(true)
+        try {
+          const data = await post('/overlay/hotkey', { enabled: turningOn }, 8000)
+          setWakeHotkeyOn(!!data.wake_hotkey)
+          setWakeHotkeyName(data.wake_hotkey_name || 'Alt+Q')
+        } catch (error) {
+          setOverlayError(`快捷键：${error?.message || error}`)
+        } finally {
+          setWakeHotkeyBusy(false)
+        }
+      }
+
       const toggleOverlay = async () => {
         if (overlayBusy) return
         if (!serviceOn) {
@@ -833,6 +863,22 @@ window.__ModuleLoader__.load({
                 opacity: refreshing || !serviceOn ? .6 : 1,
               },
             }, refreshing ? '更新中…' : '更新数据'),
+            h('button', {
+              type: 'button',
+              title: wakeHotkeyOn
+                ? `关闭快捷唤醒/扫描（${wakeHotkeyName} / ${scanHotkeyName}）`
+                : `开启 ${wakeHotkeyName} 唤醒、${scanHotkeyName} 扫描；与英雄联盟默认 Shift+技能施法冲突`,
+              disabled: wakeHotkeyBusy || !serviceOn,
+              onClick: toggleWakeHotkey,
+              style: {
+                ...S.chip,
+                fontFamily: 'inherit', fontSize: 11.5,
+                cursor: wakeHotkeyBusy || !serviceOn ? 'not-allowed' : 'pointer',
+                opacity: wakeHotkeyBusy || !serviceOn ? .6 : 1,
+                background: wakeHotkeyOn ? 'rgba(201,139,43,.12)' : 'transparent',
+                borderColor: wakeHotkeyOn ? '#C98B2B' : undefined,
+              },
+            }, wakeHotkeyBusy ? '快捷键…' : `快捷键 ${wakeHotkeyName}/${scanHotkeyName} ${wakeHotkeyOn ? '开' : '关'}`),
             serviceSwitch,
             h('button', {
               type: 'button',

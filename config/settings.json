@@ -20,7 +20,10 @@
     "toggle_mini": "Ctrl+Shift+M",
     "rescan_augments": "Ctrl+Shift+R",
     "toggle_click_through": "Ctrl+Shift+L",
-    "debug_vision": "F9"
+    "debug_vision": "F9",
+    "wake_overlay": "Shift+Q",
+    "scan_augments_hotkey": "Shift+W",
+    "wake_overlay_enabled": false
   },
   "lcu": {
     "enabled": true,

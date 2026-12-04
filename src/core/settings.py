@@ -50,6 +50,9 @@ class HotkeySettings:
     rescan_augments: str = "Ctrl+Shift+R"
     toggle_click_through: str = "Ctrl+Shift+L"
     debug_vision: str = "F9"
+    wake_overlay: str = "Shift+Q"
+    scan_augments_hotkey: str = "Shift+W"
+    wake_overlay_enabled: bool = False
 
 
 @dataclass

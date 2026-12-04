@@ -66,7 +66,7 @@ from src.lcu.listener import parse_champ_select, parse_queue_info
 log = logging.getLogger("aram-dsh-service")
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "0.4.9"
+VERSION = "0.5.1"
 IN_GAME_PHASES = {"InProgress", "Reconnect"}
 
 
@@ -777,7 +777,15 @@ class AramService:
                 process = psutil.Process(pid)
                 cmdline = " ".join(process.cmdline())
                 if "desktop_overlay.py" in cmdline:
-                    return {"ok": True, "enabled": enabled, "running": True, "pid": pid}
+                    return {
+                        "ok": True,
+                        "enabled": enabled,
+                        "running": True,
+                        "pid": pid,
+                        "wake_hotkey": self.settings.settings.hotkeys.wake_overlay_enabled,
+                        "wake_hotkey_name": self.settings.settings.hotkeys.wake_overlay,
+                        "scan_hotkey_name": self.settings.settings.hotkeys.scan_augments_hotkey,
+                    }
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 pass
             try:
@@ -791,7 +799,15 @@ class AramService:
             "pid": None,
             "script": str(self.overlay_script),
             "pyside": bool(importlib.util.find_spec("PySide6")),
+            "wake_hotkey": self.settings.settings.hotkeys.wake_overlay_enabled,
+            "wake_hotkey_name": self.settings.settings.hotkeys.wake_overlay,
+            "scan_hotkey_name": self.settings.settings.hotkeys.scan_augments_hotkey,
         }
+
+    def set_wake_hotkey(self, enabled: bool) -> dict[str, Any]:
+        self.settings.settings.hotkeys.wake_overlay_enabled = bool(enabled)
+        self.settings.save()
+        return self.overlay_status()
 
     def start_overlay(self, *, persist: bool = False) -> dict[str, Any]:
         if persist:
@@ -1002,6 +1018,11 @@ def _handler_for(service: AramService):
                     return self._send(200, service.start_overlay(persist=bool(body.get("persist"))))
                 if path == "/overlay/stop":
                     return self._send(200, service.stop_overlay(persist=bool(body.get("persist"))))
+                if path == "/overlay/hotkey":
+                    return self._send(
+                        200,
+                        service.set_wake_hotkey(bool(body.get("enabled"))),
+                    )
                 return self._send(404, {"ok": False, "error": "not found"})
             except ServiceError as exc:
                 return self._send(400, {"ok": False, "error": str(exc)})
