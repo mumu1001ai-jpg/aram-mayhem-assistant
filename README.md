@@ -83,8 +83,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package_share.ps1
 - 点标题栏「收起」、按 `Esc`，或点击游戏/其他窗口时自动缩回半隐藏图标，减少对视野的遮挡。
 - **游戏必须使用「无边框」或「窗口化」**：独占全屏会盖住所有 Windows 置顶窗口，图标和 OCR 都无法显示/截图。游戏内按 Esc → 视频 → 窗口模式 → 无边框。
 - 展开后可以拖动标题栏移动；拖到左/右边缘会吸附，收起后回到右边缘半隐藏。
-- **Shift+Q 唤醒 / Shift+W 扫描**：默认关闭；页面右上角「快捷键 Shift+Q/Shift+W 开/关」可启用。启用后按 Shift+Q 将面板展开并居中到屏幕中央，按 Shift+W 直接扫描当前海克斯并把面板居中。
-  - **冲突提示**：英雄联盟默认把 `Shift+技能` 用作“带指示器的快捷施法”，所以开启后按 Shift+Q/Shift+W 会同时施放对应技能并唤醒/扫描。需要避开冲突时，把 `config/settings.json` 的 `hotkeys.wake_overlay` / `hotkeys.scan_augments_hotkey` 改成例如 `Alt+Shift+Q` / `Alt+Shift+W`，再重新打开图标。
+- **Shift+Z 唤醒 / Shift+X 扫描**：默认关闭；页面右上角「快捷键 Shift+Z/Shift+X 开/关」可启用。启用后按 Shift+Z 将面板展开并居中到屏幕中央，按 Shift+X 直接扫描当前海克斯并把面板居中。
+  - **冲突提示**：Shift+Z / Shift+X 不与英雄联盟默认技能键（Q/W/E/R）冲突；但联盟默认 `Z` 是聊天记录、`X` 是攻击型移动，且全局监听不会拦截按键。在聊天框输入大写 Z/X、或你自己改过这两个组合键时仍可能触发。需要完全避开时，把 `config/settings.json` 的 `hotkeys.wake_overlay` / `hotkeys.scan_augments_hotkey` 改成例如 `Ctrl+Shift+Z` / `Ctrl+Shift+X`，再重新打开图标。
 - 海克斯品质使用官方配色：**棱彩**为青→紫→金的虹彩渐变，**黄金**为金色，**白银**为银灰；页面和桌面图标保持一致。
 - 游戏中如果服务是在选人结束后才启动，会通过 **Live Client Data API** 读取当前英雄，不要求重新进选人。
 - 关闭图标或页面开关会退出进程并记住「关闭」，下次插件加载不会再自动弹出；点页面开关或调用 `aram_overlay open` 可重新打开。

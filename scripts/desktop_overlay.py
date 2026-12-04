@@ -505,13 +505,13 @@ class FloatingOverlay(QWidget):
         self._f9_timer.timeout.connect(self._poll_f9)
         self._f9_timer.start()
         self._wake_enabled = False
-        self._wake_hotkey = "Shift+Q"
+        self._wake_hotkey = "Shift+Z"
         self._wake_mods: set[str] = {"shift"}
-        self._wake_vk = 0x51
+        self._wake_vk = 0x5A
         self._wake_down = False
-        self._scan_hotkey = "Shift+W"
+        self._scan_hotkey = "Shift+X"
         self._scan_mods: set[str] = {"shift"}
-        self._scan_vk = 0x57
+        self._scan_vk = 0x58
         self._scan_down = False
         self._hotkey_mtime = 0.0
         self._hotkey_timer = QTimer(self)
@@ -1274,8 +1274,8 @@ class FloatingOverlay(QWidget):
             if not isinstance(hotkeys, dict):
                 hotkeys = {}
             self._wake_enabled = bool(hotkeys.get("wake_overlay_enabled", False))
-            self._wake_hotkey = str(hotkeys.get("wake_overlay", "Shift+Q") or "Shift+Q")
-            self._scan_hotkey = str(hotkeys.get("scan_augments_hotkey", "Shift+W") or "Shift+W")
+            self._wake_hotkey = str(hotkeys.get("wake_overlay", "Shift+Z") or "Shift+Z")
+            self._scan_hotkey = str(hotkeys.get("scan_augments_hotkey", "Shift+X") or "Shift+X")
             mods, vk = self._parse_hotkey(self._wake_hotkey)
             self._wake_mods = mods
             self._wake_vk = vk

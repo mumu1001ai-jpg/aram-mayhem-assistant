@@ -428,8 +428,8 @@ window.__ModuleLoader__.load({
       const [overlayBusy, setOverlayBusy] = useState(false)
       const [overlayError, setOverlayError] = useState('')
       const [wakeHotkeyOn, setWakeHotkeyOn] = useState(false)
-      const [wakeHotkeyName, setWakeHotkeyName] = useState('Shift+Q')
-      const [scanHotkeyName, setScanHotkeyName] = useState('Shift+W')
+      const [wakeHotkeyName, setWakeHotkeyName] = useState('Shift+Z')
+      const [scanHotkeyName, setScanHotkeyName] = useState('Shift+X')
       const [wakeHotkeyBusy, setWakeHotkeyBusy] = useState(false)
       const [refreshing, setRefreshing] = useState(false)
       const [refreshError, setRefreshError] = useState('')
@@ -473,8 +473,8 @@ window.__ModuleLoader__.load({
             if (!alive) return
             setOverlayOn(!!data.running)
             setWakeHotkeyOn(!!data.wake_hotkey)
-            setWakeHotkeyName(data.wake_hotkey_name || 'Shift+Q')
-            setScanHotkeyName(data.scan_hotkey_name || 'Shift+W')
+            setWakeHotkeyName(data.wake_hotkey_name || 'Shift+Z')
+            setScanHotkeyName(data.scan_hotkey_name || 'Shift+X')
             setOverlayError(data.pyside === false ? '缺少 PySide6，无法启动桌面图标' : '')
           } catch {
             if (alive) setOverlayOn(false)
@@ -703,9 +703,11 @@ window.__ModuleLoader__.load({
         const turningOn = !wakeHotkeyOn
         if (turningOn) {
           const accepted = window.confirm(
-            `${wakeHotkeyName} 唤醒 / ${scanHotkeyName} 扫描，与《英雄联盟》默认的 Shift+技能“带指示器快捷施法”冲突：\n`
-            + `按下 ${wakeHotkeyName} 或 ${scanHotkeyName} 时，游戏仍会施放对应技能，同时海斗助手会唤醒或扫描。\n\n`
-            + '如果常用 Shift+技能施法，建议不要开启。仍要开启吗？',
+            `${wakeHotkeyName} 唤醒 / ${scanHotkeyName} 扫描。\n`
+            + 'Shift+Z / Shift+X 不与英雄联盟默认技能键直接冲突，但：\n'
+            + '1. 在聊天框输入大写 Z/X 时也会触发；\n'
+            + '2. 如果你自定义了这两个组合键，仍会冲突。\n'
+            + '该快捷键只监听、不拦截游戏按键。仍要开启吗？',
           )
           if (!accepted) return
         }
@@ -713,7 +715,8 @@ window.__ModuleLoader__.load({
         try {
           const data = await post('/overlay/hotkey', { enabled: turningOn }, 8000)
           setWakeHotkeyOn(!!data.wake_hotkey)
-          setWakeHotkeyName(data.wake_hotkey_name || 'Alt+Q')
+          setWakeHotkeyName(data.wake_hotkey_name || 'Shift+Z')
+          setScanHotkeyName(data.scan_hotkey_name || 'Shift+X')
         } catch (error) {
           setOverlayError(`快捷键：${error?.message || error}`)
         } finally {
