@@ -10,8 +10,10 @@ This script refuses to run until the license is explicitly accepted.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import time
@@ -29,6 +31,7 @@ from src.core.paths import PROJECT_ROOT
 
 RAW_BASE = "https://raw.githubusercontent.com/czgreat/aramhex-data/main"
 LATEST_URL = f"{RAW_BASE}/latest.json"
+GITHUB_API = "https://api.github.com/repos/czgreat/aramhex-data"
 FILES = (
     "meta.json",
     "heroes.json",
@@ -47,11 +50,70 @@ LICENSE_TEXT = """
 """.strip()
 
 
-def _download(url: str, target: Path, *, timeout: float = 60.0) -> bytes:
+def _github_headers() -> dict[str, str]:
+    headers = {
+        "User-Agent": "ARAM-Mayhem-Assistant/0.1",
+        "Accept": "application/vnd.github+json",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _github_api_file(path: str, *, timeout: float = 60.0) -> bytes:
+    """Fetch a file through GitHub's API when raw.githubusercontent is blocked."""
+
+    metadata_response = requests.get(
+        f"{GITHUB_API}/contents/{quote(path, safe='/')}",
+        params={"ref": "main"},
+        timeout=timeout,
+        headers=_github_headers(),
+    )
+    metadata_response.raise_for_status()
+    metadata = metadata_response.json()
+    sha = str(metadata.get("sha") or "")
+    if not sha:
+        raise RuntimeError(f"GitHub API 未返回文件版本：{path}")
+    blob_response = requests.get(
+        f"{GITHUB_API}/git/blobs/{sha}",
+        timeout=timeout,
+        headers=_github_headers(),
+    )
+    blob_response.raise_for_status()
+    payload = blob_response.json()
+    if payload.get("encoding") != "base64" or not payload.get("content"):
+        raise RuntimeError(f"GitHub API 返回了无法解码的文件：{path}")
+    return base64.b64decode(payload["content"])
+
+
+def _download(
+    url: str,
+    target: Path,
+    *,
+    timeout: float = 60.0,
+    github_path: str = "",
+) -> bytes:
     target.parent.mkdir(parents=True, exist_ok=True)
-    response = requests.get(url, timeout=timeout, headers={"User-Agent": "ARAM-Mayhem-Assistant/0.1"})
-    response.raise_for_status()
-    content = response.content
+    raw_error: Exception | None = None
+    try:
+        response = requests.get(
+            url,
+            timeout=min(timeout, 20.0),
+            headers={"User-Agent": "ARAM-Mayhem-Assistant/0.1"},
+        )
+        response.raise_for_status()
+        content = response.content
+    except requests.RequestException as exc:
+        raw_error = exc
+        if not github_path:
+            raise
+        try:
+            content = _github_api_file(github_path, timeout=timeout)
+        except Exception as api_exc:
+            raise RuntimeError(
+                f"下载失败（raw: {type(raw_error).__name__}; API: {api_exc}）"
+            ) from api_exc
     target.write_bytes(content)
     return content
 
@@ -72,20 +134,22 @@ def sync(
         raise SystemExit("需要先接受 CC BY-NC 4.0（--accept-license）才能下载数据。\n" + LICENSE_TEXT)
 
     print(LICENSE_TEXT)
+    work = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="aramhex-sync-"))
+    work.mkdir(parents=True, exist_ok=True)
     print("\n[1/3] 获取最新快照信息…")
-    latest_response = requests.get(
-        LATEST_URL, timeout=30, headers={"User-Agent": "ARAM-Mayhem-Assistant/0.1"}
+    latest_content = _download(
+        LATEST_URL,
+        work / "latest.json",
+        timeout=timeout,
+        github_path="latest.json",
     )
-    latest_response.raise_for_status()
-    latest = latest_response.json()
+    latest = json.loads(latest_content)
     patch = str(latest.get("patch", "?"))
     relative = str(latest.get("path", "")).strip("/")
     if not relative:
         raise SystemExit("latest.json 缺少 path 字段")
     print(f"    版本 {patch}，路径 {relative}")
 
-    work = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="aramhex-sync-"))
-    work.mkdir(parents=True, exist_ok=True)
     (work / "latest.json").write_text(json.dumps(latest, ensure_ascii=False), encoding="utf-8")
     patch_dir = work / relative
     patch_dir.mkdir(parents=True, exist_ok=True)
@@ -97,7 +161,12 @@ def sync(
     for name in FILES:
         url = f"{RAW_BASE}/{quote(relative)}/{name}"
         target = patch_dir / name
-        content = _download(url, target, timeout=timeout)
+        content = _download(
+            url,
+            target,
+            timeout=timeout,
+            github_path=f"{relative}/{name}",
+        )
         expected = expected_hashes.get(name)
         if expected and _sha256(content) != expected:
             raise SystemExit(f"文件校验失败: {name}（上游可能正在更新，请稍后重试）")
