@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
  * The client page (client.js) talks to the same service over loopback.
  */
 export const name = 'aram-mayhem'
-export const inject = ['tools', 'systemPrompt', 'webServer']
+export const inject = ['tools', 'systemPrompt', 'webServer', 'connection']
 
 const DEFAULTS = {
   pythonPath: 'python',
@@ -253,6 +253,17 @@ export function apply(ctx, config = {}) {
    */
   async function proxy(req, res) {
     try {
+      const rejection = ctx.connection.requestRejection(req)
+      if (rejection !== undefined) {
+        res.statusCode = rejection
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.setHeader('Cache-Control', 'no-store')
+        res.end(JSON.stringify({
+          ok: false,
+          error: rejection === 401 ? 'Unauthorized' : 'Forbidden',
+        }))
+        return
+      }
       if (!(await alive())) {
         res.statusCode = 503
         res.setHeader('Content-Type', 'application/json; charset=utf-8')
@@ -300,6 +311,13 @@ export function apply(ctx, config = {}) {
       res.end(JSON.stringify(payload))
     }
     try {
+      const rejection = ctx.connection.requestRejection(req)
+      if (rejection !== undefined) {
+        return send(rejection, {
+          ok: false,
+          error: rejection === 401 ? 'Unauthorized' : 'Forbidden',
+        })
+      }
       if (req.method === 'GET' && path === '/status') {
         return send(200, await serviceInfo())
       }
