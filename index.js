@@ -98,6 +98,69 @@ function buildBrief(build) {
   ].join('\n')
 }
 
+function fmtLiveTeam(label, team) {
+  const players = team?.players || []
+  const hidden = Number(team?.hidden_count || 0)
+  if (!players.length) {
+    return `${label}：${hidden > 0 ? `客户端未公开（${hidden} 位）` : '暂无数据'}`
+  }
+  const lines = [`${label}（${players.length} 位${hidden > 0 ? `，未公开 ${hidden} 位` : ''}）：`]
+  for (const p of players) {
+    const items = (p.items || []).filter(i => !i.consumable).map(i => i.name).join(' + ') || '无装备'
+    const spells = (p.summoner_spells || []).join('/')
+    const selfTag = p.is_self ? ' [我]' : ''
+    lines.push(
+      `- ${p.champion_name}${selfTag} Lv.${p.level} ${p.kda_label}`
+      + (spells ? `｜${spells}` : '')
+      + `｜${items}`,
+    )
+  }
+  return lines.join('\n')
+}
+
+function fmtLiveRecommendation(rec) {
+  if (!rec) return '当前无法生成对局出装推荐（尚未识别到英雄）。'
+  const lines = [
+    `${rec.champion_name} · 对局出装建议（${rec.recommended_route_label || rec.detected_style_label || '常规'}）`,
+  ]
+  if (rec.route_reason) lines.push(`路线：${rec.route_reason}`)
+  if (rec.context?.threat_badges?.length) {
+    lines.push(`局势：${rec.context.threat_badges.join(' · ')}`)
+  }
+  if (rec.current_gold > 0) {
+    lines.push(`当前金币：${Math.floor(rec.current_gold)}G`)
+  }
+  if (rec.quick_components?.length) {
+    lines.push('', '优先过渡小件：')
+    for (const item of rec.quick_components) {
+      lines.push(`- ${item.name}（${item.price}G${item.affordable ? ' · 当前可买' : ''}）：${(item.reasons || []).join('；')}`)
+    }
+  }
+  if (rec.boots?.length && !rec.boots_owned) {
+    lines.push('', '鞋子建议：')
+    for (const boot of rec.boots) {
+      lines.push(`- ${boot.name}（${boot.price}G${boot.affordable ? ' · 可买' : ''}）：${(boot.reasons || []).join('；')}`)
+    }
+  }
+  if (rec.next_items?.length) {
+    lines.push('', '下一步推荐成装：')
+    rec.next_items.forEach((item, index) => {
+      lines.push(
+        `${index + 1}. [${item.role}] ${item.name}（${item.price}G${item.affordable ? ' · 当前可买' : ''} · ${Math.round(item.score)}分）`
+        + `：${(item.reasons || []).join('；')}`,
+      )
+    })
+  }
+  if (rec.alerts?.length) {
+    lines.push('', '局势与避坑提醒：')
+    for (const alert of rec.alerts) {
+      lines.push(`- ${alert.title}：${alert.detail}`)
+    }
+  }
+  if (rec.note) lines.push('', rec.note)
+  return lines.join('\n')
+}
+
 /**
  * @param {import('@deepseek-ai/cordis').Context} ctx
  * @param {Partial<typeof DEFAULTS>} [config]
@@ -470,6 +533,52 @@ export function apply(ctx, config = {}) {
     },
   }
 
+  definitions.aram_live = {
+    name: 'aram_live',
+    description: 'Read-only live match teams, levels, KDA, summoner spells and current items from Riot Live Client Data '
+      + '(or LCU champ select when not yet in game). Never fabricates hidden enemy picks.',
+    parameters: objectSchema({}, []),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async () => {
+      const data = await get('/live')
+      const live = data.live || {}
+      if (!live.available) {
+        return `当前未读取到实时对局数据：${live.error || '未在选人或对局中'}。`
+      }
+      const sourceLabel = live.source === 'live_client'
+        ? `局内实时（${Math.floor((live.game_time || 0) / 60)}分${Math.floor((live.game_time || 0) % 60)}秒）`
+        : '选人阶段（LCU 已公开数据）'
+      const lines = [
+        `状态：${sourceLabel}${live.stale ? ' · 使用最近缓存' : ''}`,
+        '',
+        fmtLiveTeam('敌方阵容', live.enemy_team),
+        '',
+        fmtLiveTeam('己方阵容', live.my_team),
+      ]
+      return lines.join('\n')
+    },
+  }
+
+  definitions.aram_live_build = {
+    name: 'aram_live_build',
+    description: 'Recommend context-aware items, boots, quick counter components and build path based on own champion, '
+      + 'ally composition, enemy champions and observed enemy items (plus optional selected augments).',
+    parameters: objectSchema({
+      champion: { type: 'string', description: 'Optional champion name/alias/ID override; omit to use current champion.' },
+      augments: { type: 'string', description: 'Optional comma-separated selected augment names/IDs for synergy scoring.' },
+      style: { type: 'string', description: 'Optional preferred style override (ad_crit, ad_onhit, ad_lethality, ad_bruiser, ap_burst, ap_dps, tank, enchanter).' },
+    }, []),
+    output: { schema: { type: 'string' }, render: (_args, value) => asText(value) },
+    execute: async args => {
+      const data = await post('/live/build', {
+        champion: args?.champion || undefined,
+        augments: args?.augments || '',
+        style: args?.style || '',
+      })
+      return `${fmtLiveRecommendation(data.recommendation)}\n\n${await dataNote()}`
+    },
+  }
+
   definitions.aram_scan = {
     name: 'aram_scan',
     description: 'Run the local screen OCR scan for the in-game augment card selection. It reads the game client '
@@ -594,7 +703,7 @@ export function apply(ctx, config = {}) {
     order: 210,
     text: 'When the user asks about League of Legends ARAM: Mayhem (海克斯大乱斗) champions, augment choices, '
       + 'win rates, builds or the current client state, use the aram_status / aram_champion / aram_augment_rank / '
-      + 'aram_build / aram_lcu tools instead of guessing. The local service does not auto-start; use aram_service '
+      + 'aram_build / aram_lcu / aram_live / aram_live_build tools instead of guessing. The local service does not auto-start; use aram_service '
       + 'to start/stop it when needed. '
       + 'Use aram_scan only when a game is running and the user '
       + 'asks about the cards currently on screen. State the patch and that the data is a partial sample; '

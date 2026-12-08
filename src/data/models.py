@@ -148,6 +148,7 @@ class ItemRef:
     name: str = ""
     total: int = 0
     types: tuple[str, ...] = ()
+    category: str = "other"
 
     @property
     def short_name(self) -> str:
@@ -239,6 +240,8 @@ class ChampionSummary:
 class ChampSelectState:
     my_champion_id: int = 0
     bench_champion_ids: tuple[int, ...] = ()
+    ally_champion_ids: tuple[int, ...] = ()
+    enemy_champion_ids: tuple[int, ...] = ()
     local_cell_id: int = -1
     phase: str = ""
     queue_id: int | None = None
@@ -252,6 +255,174 @@ class ChampSelectState:
     @property
     def my_champion(self) -> int:
         return self.my_champion_id
+
+
+@dataclass(frozen=True)
+class ItemSnapshot:
+    id: str
+    name: str = ""
+    count: int = 1
+    price: int = 0
+    slot: int = 0
+    consumable: bool = False
+    types: tuple[str, ...] = ()
+    category: str = "other"
+
+
+@dataclass(frozen=True)
+class ActivePlayerStats:
+    attack_damage: float = 0.0
+    ability_power: float = 0.0
+    armor: float = 0.0
+    magic_resist: float = 0.0
+    max_health: float = 0.0
+    attack_speed: float = 0.0
+    crit_chance: float = 0.0
+    ability_haste: float = 0.0
+    armor_pen_flat: float = 0.0
+    armor_pen_percent: float = 0.0
+    magic_pen_flat: float = 0.0
+    magic_pen_percent: float = 0.0
+    life_steal: float = 0.0
+    omnivamp: float = 0.0
+
+
+@dataclass(frozen=True)
+class PlayerSnapshot:
+    champion_id: int = 0
+    champion_name: str = ""
+    raw_champion_name: str = ""
+    summoner_name: str = ""
+    riot_id: str = ""
+    team: str = ""
+    level: int = 1
+    kills: int = 0
+    deaths: int = 0
+    assists: int = 0
+    creep_score: int = 0
+    is_dead: bool = False
+    respawn_timer: float = 0.0
+    summoner_spells: tuple[str, ...] = ()
+    items: tuple[ItemSnapshot, ...] = ()
+    is_self: bool = False
+    is_enemy: bool = False
+
+    @property
+    def kda_label(self) -> str:
+        return f"{self.kills}/{self.deaths}/{self.assists}"
+
+    @property
+    def item_gold(self) -> int:
+        return sum(max(0, item.price) * max(1, item.count) for item in self.items if not item.consumable)
+
+
+@dataclass(frozen=True)
+class TeamSnapshot:
+    team_id: str = ""
+    is_enemy: bool = False
+    players: tuple[PlayerSnapshot, ...] = ()
+    hidden_count: int = 0
+
+
+@dataclass(frozen=True)
+class LiveGameSnapshot:
+    available: bool = False
+    in_game: bool = False
+    source: str = "none"  # live_client | lcu_champ_select | none
+    game_mode: str = ""
+    game_time: float = 0.0
+    map_number: int = 0
+    current_gold: float = 0.0
+    active_stats: ActivePlayerStats | None = None
+    self_player: PlayerSnapshot | None = None
+    my_team: TeamSnapshot = field(default_factory=lambda: TeamSnapshot(team_id="ALLY", is_enemy=False))
+    enemy_team: TeamSnapshot = field(default_factory=lambda: TeamSnapshot(team_id="ENEMY", is_enemy=True))
+    updated_at: float = 0.0
+    stale: bool = False
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class PlayerThreat:
+    champion_id: int
+    champion_name: str
+    detected_style: str
+    detected_style_label: str
+    threat_weight: float
+    item_gold: int
+    kda_label: str
+    off_meta: bool = False
+    off_meta_note: str = ""
+    tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MatchupContext:
+    stage: str = "none"  # champ_select | in_game | champion_only
+    enemy_known_count: int = 0
+    enemy_hidden_count: int = 0
+    enemy_ad_share: float = 0.5
+    enemy_ap_share: float = 0.5
+    enemy_tank_pressure: float = 0.0
+    enemy_heal_pressure: float = 0.0
+    enemy_shield_pressure: float = 0.0
+    enemy_crit_pressure: float = 0.0
+    enemy_as_pressure: float = 0.0
+    enemy_cc_pressure: float = 0.0
+    enemy_burst_pressure: float = 0.0
+    enemy_poke_pressure: float = 0.0
+    ally_ad_share: float = 0.5
+    ally_ap_share: float = 0.5
+    ally_frontline_count: int = 0
+    ally_anti_heal_carriers: tuple[str, ...] = ()
+    ally_team_auras: tuple[str, ...] = ()
+    enemy_threats: tuple[PlayerThreat, ...] = ()
+    threat_badges: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RecommendedItem:
+    id: str
+    name: str
+    price: int = 0
+    role: str = "核心"  # 路线 | 鞋子 | 小件 | 核心 | 针对 | 保命
+    score: float = 0.0
+    priority: str = "medium"  # high | medium | low
+    affordable: bool = False
+    owned: bool = False
+    reasons: tuple[str, ...] = ()
+    counter_targets: tuple[str, ...] = ()
+    upgrade_to: tuple[str, ...] = ()
+    types: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BuildAlert:
+    level: str = "info"  # warn | tip | info
+    title: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class BuildRecommendation:
+    champion_id: int
+    champion_name: str
+    stage: str
+    current_gold: float = 0.0
+    detected_style: str = ""
+    detected_style_label: str = ""
+    style_locked: bool = False
+    recommended_route: str = ""
+    recommended_route_label: str = ""
+    route_reason: str = ""
+    boots: tuple[RecommendedItem, ...] = ()
+    boots_owned: bool = False
+    quick_components: tuple[RecommendedItem, ...] = ()
+    next_items: tuple[RecommendedItem, ...] = ()
+    alerts: tuple[BuildAlert, ...] = ()
+    context: MatchupContext = field(default_factory=MatchupContext)
+    selected_augments: tuple[str, ...] = ()
+    note: str = ""
 
 
 @dataclass(frozen=True)

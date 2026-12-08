@@ -10,6 +10,9 @@ Endpoints (all JSON, CORS enabled for the local DSH page):
     GET  /health
     GET  /meta
     GET  /snapshot
+    GET  /live?include_build=0
+    GET  /live/build?champion=&augments=&style=
+    POST /live/build {"champion": "亚索", "augments": ["珠光护手"], "style": ""}
     GET  /champions?q=&limit=
     GET  /champion?champion=亚索&top=5
     GET  /augments?champion=157&augments=3081,1030&top=5
@@ -38,35 +41,40 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
 import psutil
-import requests
-import urllib3
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.core.settings import SettingsManager
+from src.data.build_recommender import recommend_build
 from src.data.fetcher import DataError, load_dataset_from_url
 from src.data.matcher import StatsMatcher
 from src.data.models import (
     Augment,
     AugmentEvaluation,
     AugmentMatch,
+    BuildRecommendation,
     Champion,
     ChampionBuild,
     ChampionSummary,
     DatasetMeta,
     ItemRef,
+    ItemSnapshot,
+    LiveGameSnapshot,
+    PlayerSnapshot,
+    RecommendedItem,
+    TeamSnapshot,
 )
 from src.data.scoring import recommendation_score, tags_for_candidate
 from src.data.store import StatsRepository
 from src.lcu.connector import LCUAuthError, LCUClient, LCUConnector, LCUError, QueueInfo
 from src.lcu.listener import parse_champ_select, parse_queue_info
+from src.lcu.live_client import LiveClientReader, champ_select_live_snapshot
 
 log = logging.getLogger("aram-dsh-service")
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
 IN_GAME_PHASES = {"InProgress", "Reconnect"}
 
 
@@ -214,6 +222,8 @@ def _state_json(state: Any) -> dict[str, Any] | None:
     return {
         "my_champion_id": state.my_champion_id,
         "bench_champion_ids": list(state.bench_champion_ids),
+        "ally_champion_ids": list(getattr(state, "ally_champion_ids", ()) or ()),
+        "enemy_champion_ids": list(getattr(state, "enemy_champion_ids", ()) or ()),
         "local_cell_id": state.local_cell_id,
         "phase": state.phase,
         "queue_id": state.queue_id,
@@ -222,6 +232,153 @@ def _state_json(state: Any) -> dict[str, Any] | None:
         "is_aram": state.is_aram,
         "is_mayhem": state.is_mayhem,
         "mode_label": state.mode_label,
+    }
+
+
+def _item_snapshot_json(item: ItemSnapshot) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "name": item.name,
+        "count": item.count,
+        "price": item.price,
+        "slot": item.slot,
+        "consumable": item.consumable,
+        "types": list(item.types),
+        "category": item.category,
+    }
+
+
+def _player_snapshot_json(player: PlayerSnapshot) -> dict[str, Any]:
+    return {
+        "champion_id": player.champion_id,
+        "champion_name": player.champion_name,
+        "raw_champion_name": player.raw_champion_name,
+        "summoner_name": player.summoner_name,
+        "riot_id": player.riot_id,
+        "team": player.team,
+        "level": player.level,
+        "kills": player.kills,
+        "deaths": player.deaths,
+        "assists": player.assists,
+        "kda_label": player.kda_label,
+        "creep_score": player.creep_score,
+        "is_dead": player.is_dead,
+        "respawn_timer": round(player.respawn_timer, 1),
+        "summoner_spells": list(player.summoner_spells),
+        "items": [_item_snapshot_json(item) for item in player.items],
+        "item_gold": player.item_gold,
+        "is_self": player.is_self,
+        "is_enemy": player.is_enemy,
+    }
+
+
+def _team_snapshot_json(team: TeamSnapshot) -> dict[str, Any]:
+    return {
+        "team_id": team.team_id,
+        "is_enemy": team.is_enemy,
+        "players": [_player_snapshot_json(player) for player in team.players],
+        "hidden_count": team.hidden_count,
+    }
+
+
+def _live_snapshot_json(snapshot: LiveGameSnapshot) -> dict[str, Any]:
+    stats = snapshot.active_stats
+    return {
+        "available": snapshot.available,
+        "in_game": snapshot.in_game,
+        "source": snapshot.source,
+        "game_mode": snapshot.game_mode,
+        "game_time": round(snapshot.game_time, 1),
+        "map_number": snapshot.map_number,
+        "current_gold": round(snapshot.current_gold, 1),
+        "active_stats": None if stats is None else asdict(stats),
+        "self_player": None if snapshot.self_player is None else _player_snapshot_json(snapshot.self_player),
+        "my_team": _team_snapshot_json(snapshot.my_team),
+        "enemy_team": _team_snapshot_json(snapshot.enemy_team),
+        "updated_at": snapshot.updated_at,
+        "stale": snapshot.stale,
+        "error": snapshot.error,
+    }
+
+
+def _recommended_item_json(item: RecommendedItem) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "name": item.name,
+        "price": item.price,
+        "role": item.role,
+        "score": item.score,
+        "priority": item.priority,
+        "affordable": item.affordable,
+        "owned": item.owned,
+        "reasons": list(item.reasons),
+        "counter_targets": list(item.counter_targets),
+        "upgrade_to": list(item.upgrade_to),
+        "types": list(item.types),
+    }
+
+
+def _build_recommendation_json(rec: BuildRecommendation | None) -> dict[str, Any] | None:
+    if rec is None:
+        return None
+    ctx = rec.context
+    return {
+        "champion_id": rec.champion_id,
+        "champion_name": rec.champion_name,
+        "stage": rec.stage,
+        "current_gold": rec.current_gold,
+        "detected_style": rec.detected_style,
+        "detected_style_label": rec.detected_style_label,
+        "style_locked": rec.style_locked,
+        "recommended_route": rec.recommended_route,
+        "recommended_route_label": rec.recommended_route_label,
+        "route_reason": rec.route_reason,
+        "boots": [_recommended_item_json(item) for item in rec.boots],
+        "boots_owned": rec.boots_owned,
+        "quick_components": [_recommended_item_json(item) for item in rec.quick_components],
+        "next_items": [_recommended_item_json(item) for item in rec.next_items],
+        "alerts": [
+            {"level": alert.level, "title": alert.title, "detail": alert.detail}
+            for alert in rec.alerts
+        ],
+        "selected_augments": list(rec.selected_augments),
+        "note": rec.note,
+        "context": {
+            "stage": ctx.stage,
+            "enemy_known_count": ctx.enemy_known_count,
+            "enemy_hidden_count": ctx.enemy_hidden_count,
+            "enemy_ad_share": ctx.enemy_ad_share,
+            "enemy_ap_share": ctx.enemy_ap_share,
+            "enemy_tank_pressure": ctx.enemy_tank_pressure,
+            "enemy_heal_pressure": ctx.enemy_heal_pressure,
+            "enemy_shield_pressure": ctx.enemy_shield_pressure,
+            "enemy_crit_pressure": ctx.enemy_crit_pressure,
+            "enemy_as_pressure": ctx.enemy_as_pressure,
+            "enemy_cc_pressure": ctx.enemy_cc_pressure,
+            "enemy_burst_pressure": ctx.enemy_burst_pressure,
+            "enemy_poke_pressure": ctx.enemy_poke_pressure,
+            "ally_ad_share": ctx.ally_ad_share,
+            "ally_ap_share": ctx.ally_ap_share,
+            "ally_frontline_count": ctx.ally_frontline_count,
+            "ally_anti_heal_carriers": list(ctx.ally_anti_heal_carriers),
+            "ally_team_auras": list(ctx.ally_team_auras),
+            "threat_badges": list(ctx.threat_badges),
+            "enemy_threats": [
+                {
+                    "champion_id": threat.champion_id,
+                    "champion_name": threat.champion_name,
+                    "detected_style": threat.detected_style,
+                    "detected_style_label": threat.detected_style_label,
+                    "threat_weight": threat.threat_weight,
+                    "item_gold": threat.item_gold,
+                    "kda_label": threat.kda_label,
+                    "off_meta": threat.off_meta,
+                    "off_meta_note": threat.off_meta_note,
+                    "tags": list(threat.tags),
+                }
+                for threat in ctx.enemy_threats
+            ],
+        },
     }
 
 
@@ -254,6 +411,8 @@ class AramService:
         self.meta = self.repo.dataset_meta()
         self.epoch = 0
         self._summary_cache: dict[tuple[int, int, int], dict[str, Any]] = {}
+        self._live_build_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.live_reader = LiveClientReader(timeout=0.8, min_interval=1.0)
         self.connector = LCUConnector(
             timeout=lcu_timeout,
             install_dir=self.settings.settings.lcu.install_dir or None,
@@ -381,47 +540,204 @@ class AramService:
             except Exception:
                 pass
 
-    def _live_champion_id(self) -> int:
-        """Resolve the current champion from the in-game Live Client Data API.
+    def _champion_lookup_tuple(self, name: str) -> tuple[int, str] | None:
+        champion = self.matcher.champion_matcher.by_name(name)
+        if champion is None and "_" in name:
+            champion = self.matcher.champion_matcher.by_name(name.rsplit("_", 1)[-1])
+        if champion is None:
+            return None
+        return champion.id, champion.name
 
-        LCU has no champion once champ select is over, so a service that starts
-        during a game would otherwise show an empty overlay.
-        """
+    def _champion_by_id_tuple(self, champion_id: int) -> tuple[str, str] | None:
+        champion = self.repo.get_champion(champion_id)
+        if champion is None:
+            return None
+        return champion.name, champion.alias
+
+    def _item_lookup(self, item_id: str) -> ItemRef | None:
+        item = self.repo.get_item(item_id)
+        if item.name == item.id and item.total == 0 and not item.types:
+            return None
+        return item
+
+    def _live_champion_id(self) -> int:
+        """Resolve the current champion from the in-game Live Client Data API."""
 
         now = time.monotonic()
-        if now - self._live_champion_at < 5.0:
+        if now - self._live_champion_at < 2.0:
             return self._live_champion
         self._live_champion_at = now
-        found_id = 0
-        try:
-            response = requests.get(
-                "https://127.0.0.1:2999/liveclientdata/allgamedata",
-                timeout=2.5,
-                verify=False,
-            )
-            response.raise_for_status()
-            data = response.json()
-            active = data.get("activePlayer") or {}
-            active_name = active.get("summonerName") or active.get("riotId") or ""
-            candidate = ""
-            for player in data.get("allPlayers") or []:
-                if player.get("summonerName") == active_name or player.get("riotId") == active_name:
-                    candidate = str(player.get("championName") or "")
-                    if not candidate:
-                        raw = str(player.get("rawChampionName") or "")
-                        candidate = raw.rsplit("_", 1)[-1]
-                    break
-            if candidate:
-                champion = self.matcher.champion_matcher.by_name(candidate)
-                if champion is None:
-                    raw = candidate.rsplit("_", 1)[-1]
-                    champion = self.matcher.champion_matcher.by_name(raw)
-                if champion is not None:
-                    found_id = champion.id
-        except (requests.RequestException, ValueError, KeyError):
-            found_id = 0
+        snap = self.live_reader.fetch(
+            summoner_hint=self._summoner_name,
+            champion_lookup=self._champion_lookup_tuple,
+            item_lookup=self._item_lookup,
+        )
+        found_id = snap.self_player.champion_id if snap.available and snap.self_player else 0
         self._live_champion = found_id
         return found_id
+
+    def live_snapshot(self, *, force: bool = False) -> LiveGameSnapshot:
+        """Return merged read-only live match or champ-select team snapshot."""
+
+        lcu = self._lcu_snapshot()
+        phase = str(lcu.get("phase") or "")
+        state = self._state
+
+        # During ChampSelect, avoid unnecessary port 2999 timeout and read LCU teams.
+        if phase == "ChampSelect" and state is not None:
+            return champ_select_live_snapshot(
+                state,
+                champion_by_id=self._champion_by_id_tuple,
+                summoner_name=self._summoner_name,
+            )
+
+        # In-game (or when LCU is disconnected and game may already be running):
+        # query local Live Client Data (throttled to <= 1 req/s).
+        if lcu.get("in_game") or not lcu.get("connected"):
+            live_snap = self.live_reader.fetch(
+                summoner_hint=self._summoner_name,
+                champion_lookup=self._champion_lookup_tuple,
+                item_lookup=self._item_lookup,
+                force=force,
+            )
+            if live_snap.available:
+                if live_snap.self_player and live_snap.self_player.champion_id:
+                    self._live_champion = live_snap.self_player.champion_id
+                    self._live_champion_at = time.monotonic()
+                return live_snap
+            return live_snap
+
+        return LiveGameSnapshot(
+            available=False,
+            in_game=False,
+            source="none",
+            updated_at=time.time(),
+            error="当前未在选人或对局中",
+        )
+
+    def _parse_augment_names(self, raw_augments: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+        if raw_augments is None:
+            return ()
+        tokens: list[str] = []
+        if isinstance(raw_augments, (list, tuple)):
+            tokens = [str(item).strip() for item in raw_augments if str(item).strip()]
+        else:
+            text = str(raw_augments).strip()
+            if text:
+                tokens = [tok.strip() for tok in re.split(r"[,，;；]+", text) if tok.strip()]
+        names: list[str] = []
+        for token in tokens:
+            try:
+                aug = self.repo.get_augment(int(token))
+                if aug:
+                    names.append(aug.name)
+                    continue
+            except ValueError:
+                pass
+            found = self.matcher.match_augment(token)
+            names.append(found.augment.name if found else token)
+        return tuple(dict.fromkeys(names))
+
+    def _live_build_for_snapshot(
+        self,
+        snap: LiveGameSnapshot,
+        *,
+        champion: str | int | None = None,
+        augments: str | list[str] | tuple[str, ...] | None = None,
+        style: str = "",
+    ) -> tuple[dict[str, Any] | None, int]:
+        resolved = self._resolve_champion(champion) if champion not in (None, "") else None
+        if resolved is not None:
+            resolved_cid = resolved.id
+        elif snap.self_player and snap.self_player.champion_id > 0:
+            resolved_cid = snap.self_player.champion_id
+        elif self._state and self._state.my_champion_id > 0:
+            resolved_cid = self._state.my_champion_id
+        else:
+            resolved_cid = 0
+
+        if resolved_cid <= 0:
+            return None, 0
+
+        augment_names = self._parse_augment_names(augments)
+        style_key = str(style or "").strip()
+        cache_key = (
+            self.epoch,
+            resolved_cid,
+            snap.source,
+            snap.in_game,
+            int(snap.current_gold // 50),
+            tuple(
+                (p.champion_id, tuple((i.id, i.count) for i in p.items), p.kills, p.deaths, p.assists)
+                for p in snap.my_team.players
+            ),
+            tuple(
+                (p.champion_id, tuple((i.id, i.count) for i in p.items), p.kills, p.deaths, p.assists)
+                for p in snap.enemy_team.players
+            ),
+            snap.enemy_team.hidden_count,
+            augment_names,
+            style_key,
+        )
+        cached = self._live_build_cache.get(cache_key)
+        if cached is not None:
+            return cached, resolved_cid
+
+        rec = recommend_build(
+            snap,
+            self.repo,
+            champion_id=resolved_cid,
+            selected_augments=augment_names,
+            preferred_style=style_key or None,
+        )
+        payload = _build_recommendation_json(rec)
+        if len(self._live_build_cache) > 64:
+            self._live_build_cache.clear()
+        if payload is not None:
+            self._live_build_cache[cache_key] = payload
+        return payload, resolved_cid
+
+    def live(
+        self,
+        *,
+        include_build: bool = False,
+        champion: str | int | None = None,
+        augments: str | list[str] | tuple[str, ...] | None = None,
+        style: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        snap = self.live_snapshot(force=force)
+        result: dict[str, Any] = {
+            "ok": True,
+            "server_time": time.time(),
+            "live": _live_snapshot_json(snap),
+        }
+        if include_build:
+            rec_json, resolved_cid = self._live_build_for_snapshot(
+                snap,
+                champion=champion,
+                augments=augments,
+                style=style,
+            )
+            result["recommendation"] = rec_json
+            result["baseline_build"] = _build_json(self.repo.get_build(resolved_cid)) if resolved_cid else None
+        return result
+
+    def live_build(
+        self,
+        *,
+        champion: str | int | None = None,
+        augments: str | list[str] | tuple[str, ...] | None = None,
+        style: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        return self.live(
+            include_build=True,
+            champion=champion,
+            augments=augments,
+            style=style,
+            force=force,
+        )
 
     def _lcu_snapshot(self) -> dict[str, Any]:
         with self._lcu_lock:
@@ -761,6 +1077,7 @@ try {
             self.matcher.invalidate()
             self.epoch += 1
             self._summary_cache.clear()
+            self._live_build_cache.clear()
             self.meta = meta
             self._data_error = ""
             return {**_meta_json(meta), "counts": self.repo.counts()}
@@ -1039,6 +1356,32 @@ def _handler_for(service: AramService):
                     return self._send(200, service.meta_json())
                 if path == "/snapshot":
                     return self._send(200, service.snapshot())
+                if path == "/live":
+                    include_build = (query.get("include_build") or ["0"])[0].lower() in ("1", "true", "yes")
+                    champion = (query.get("champion") or query.get("name") or [""])[0]
+                    augments = (query.get("augments") or [""])[0]
+                    style = (query.get("style") or [""])[0]
+                    return self._send(
+                        200,
+                        service.live(
+                            include_build=include_build,
+                            champion=champion or None,
+                            augments=augments,
+                            style=style,
+                        ),
+                    )
+                if path == "/live/build":
+                    champion = (query.get("champion") or query.get("name") or [""])[0]
+                    augments = (query.get("augments") or [""])[0]
+                    style = (query.get("style") or [""])[0]
+                    return self._send(
+                        200,
+                        service.live_build(
+                            champion=champion or None,
+                            augments=augments,
+                            style=style,
+                        ),
+                    )
                 if path == "/champions":
                     return self._send(
                         200,
@@ -1086,6 +1429,15 @@ def _handler_for(service: AramService):
                 body = self._body()
                 if path == "/scan":
                     return self._send(200, service.scan(body.get("champion"), debug=bool(body.get("debug"))))
+                if path == "/live/build":
+                    return self._send(
+                        200,
+                        service.live_build(
+                            champion=body.get("champion"),
+                            augments=body.get("augments"),
+                            style=str(body.get("style") or ""),
+                        ),
+                    )
                 if path == "/refresh":
                     return self._send(200, {"ok": True, "meta": service.refresh(str(body.get("url") or ""))})
                 if path == "/sync-latest":
@@ -1164,6 +1516,7 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()
+        service.live_reader.close()
         service.repo.close()
     return 0
 

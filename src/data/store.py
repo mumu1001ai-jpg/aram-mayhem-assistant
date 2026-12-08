@@ -420,6 +420,7 @@ class StatsRepository:
                         name=str(row["name"]),
                         total=int(row["total"]),
                         types=tuple(_loads(row["types"], [])),
+                        category=str(row["category"] or "other"),
                     )
                     for row in rows
                 }

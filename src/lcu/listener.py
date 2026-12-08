@@ -86,16 +86,34 @@ def parse_champ_select(
     if not isinstance(my_team, list):
         my_team = []
     my_champion_id = 0
+    ally_ids: list[int] = []
     for member in my_team:
         if not isinstance(member, dict):
             continue
-        if _as_int(member.get("cellId", -1)) == local_cell_id:
-            for key in ("championId", "championPickIntent"):
-                value = _as_int(member.get(key))
-                if value > 0:
-                    my_champion_id = value
-                    break
-            break
+        member_cid = 0
+        for key in ("championId", "championPickIntent"):
+            value = _as_int(member.get(key))
+            if value > 0:
+                member_cid = value
+                break
+        if member_cid > 0 and member_cid not in ally_ids:
+            ally_ids.append(member_cid)
+        if _as_int(member.get("cellId", -1)) == local_cell_id and member_cid > 0:
+            my_champion_id = member_cid
+
+    # Strictly read only publicly revealed enemy champions (championId > 0).
+    # In ARAM champ select Riot hides enemies as 0; never fabricate them.
+    their_team = session.get("theirTeam") or []
+    if not isinstance(their_team, list):
+        their_team = []
+    enemy_ids: list[int] = []
+    for member in their_team:
+        if not isinstance(member, dict):
+            continue
+        cid = _as_int(member.get("championId"))
+        if cid > 0 and cid not in enemy_ids:
+            enemy_ids.append(cid)
+
     actions = session.get("actions") or []
     if isinstance(actions, list):
         for group in actions:
@@ -111,6 +129,8 @@ def parse_champ_select(
                 value = _as_int(action.get("championId"))
                 if value > 0:
                     my_champion_id = value
+                    if value not in ally_ids:
+                        ally_ids.append(value)
                     break
             if my_champion_id:
                 break
@@ -158,6 +178,8 @@ def parse_champ_select(
     return ChampSelectState(
         my_champion_id=my_champion_id,
         bench_champion_ids=tuple(bench_ids),
+        ally_champion_ids=tuple(ally_ids),
+        enemy_champion_ids=tuple(enemy_ids),
         local_cell_id=local_cell_id,
         phase=phase,
         queue_id=queue.queue_id,
@@ -414,6 +436,8 @@ class LCUListener:
             key = (
                 state.my_champion_id,
                 state.bench_champion_ids,
+                state.ally_champion_ids,
+                state.enemy_champion_ids,
                 state.local_cell_id,
                 state.queue_id,
                 state.is_mayhem,

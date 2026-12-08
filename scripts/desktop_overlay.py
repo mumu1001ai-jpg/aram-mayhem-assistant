@@ -461,6 +461,7 @@ class FloatingOverlay(QWidget):
         self.api_base = api.rstrip("/")
         self.persist_pref = persist_pref
         self.snap: dict[str, Any] | None = None
+        self.live_data: dict[str, Any] | None = None
         self.scan: dict[str, Any] | None = None
         self.preview: dict[str, Any] | None = None
         self.service_error = ""
@@ -495,6 +496,7 @@ class FloatingOverlay(QWidget):
         self._api = ApiClient(self.api_base, self)
         self._api.snapshot_ready.connect(self._on_snapshot)
         self._api.snapshot_failed.connect(self._on_snapshot_error)
+        self._api.live_ready.connect(self._on_live)
         self._api.scan_ready.connect(self._on_scan)
         self._api.scan_failed.connect(self._on_scan_error)
         self._api.champion_ready.connect(self._on_champion)
@@ -510,7 +512,7 @@ class FloatingOverlay(QWidget):
         self._apply_mode(False, start_expanded)
         self._poll = QTimer(self)
         self._poll.setInterval(2200)
-        self._poll.timeout.connect(self._api.get_snapshot)
+        self._poll.timeout.connect(self._poll_service)
         self._poll.start()
         # Some games (including League's borderless fullscreen window) are
         # themselves WS_EX_TOPMOST and can end up above a Qt tool window when
@@ -632,7 +634,9 @@ class FloatingOverlay(QWidget):
         tab_layout.setSpacing(2)
         self.tab_group = QButtonGroup(self)
         self.tab_buttons: list[QPushButton] = []
-        for index, (key, text) in enumerate((("champ", "英雄"), ("augment", "推荐海克斯"), ("build", "出装"))):
+        for index, (key, text) in enumerate(
+            (("champ", "英雄"), ("augment", "推荐海克斯"), ("build", "出装"), ("live", "对局"))
+        ):
             button = QPushButton(text)
             button.setObjectName("Tab")
             button.setCheckable(True)
@@ -679,6 +683,7 @@ class FloatingOverlay(QWidget):
             self._clamp_to_screen()
             self._raise_topmost()
             self._api.get_snapshot()
+            self._api.get_live(self._preview_champion_id())
             self._rebuild(force=True)
         else:
             self.stack.setCurrentIndex(0)
@@ -911,6 +916,24 @@ class FloatingOverlay(QWidget):
             super().keyPressEvent(event)
 
     # ---------------------------------------------------------------- events
+    def _preview_champion_id(self) -> int | None:
+        if not self.preview:
+            return None
+        try:
+            cid = int((self.preview.get("champion") or {}).get("id") or 0)
+            return cid if cid > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    def _poll_service(self) -> None:
+        self._api.get_snapshot()
+        if self.expanded:
+            self._api.get_live(self._preview_champion_id())
+
+    def _on_live(self, data: dict[str, Any]) -> None:
+        self.live_data = data
+        self._rebuild()
+
     def _on_snapshot(self, data: dict[str, Any]) -> None:
         self.snap = data
         self.service_error = ""
@@ -1029,6 +1052,8 @@ class FloatingOverlay(QWidget):
         snap = self.snap or {}
         lcu = snap.get("lcu") or {}
         my = snap.get("my_champion") or {}
+        live = (self.live_data or {}).get("live") or {}
+        rec = (self.live_data or {}).get("recommendation") or {}
         return (
             self.expanded,
             self.tab,
@@ -1042,12 +1067,28 @@ class FloatingOverlay(QWidget):
             tuple(item.get("champion", {}).get("id") for item in snap.get("bench", [])),
             (self.preview or {}).get("champion", {}).get("id"),
             (snap.get("meta") or {}).get("patch"),
+            live.get("available"),
+            live.get("source"),
+            int((live.get("current_gold") or 0) // 50),
+            tuple(
+                (p.get("champion_id"), len(p.get("items") or []), p.get("kda_label"))
+                for p in ((live.get("enemy_team") or {}).get("players") or [])
+            ),
+            rec.get("champion_id"),
+            rec.get("recommended_route"),
+            tuple(item.get("id") for item in (rec.get("next_items") or [])),
+            tuple(item.get("id") for item in (rec.get("quick_components") or [])),
         )
 
     def _select_tab(self, key: str) -> None:
         self.tab = key
-        for button, (tab_key, _) in zip(self.tab_buttons, (("champ", ""), ("augment", ""), ("build", ""))):
+        for button, (tab_key, _) in zip(
+            self.tab_buttons,
+            (("champ", ""), ("augment", ""), ("build", ""), ("live", "")),
+        ):
             button.setChecked(tab_key == key)
+        if key in ("build", "live") and self.expanded:
+            self._api.get_live(self._preview_champion_id())
         self._rebuild(force=True)
 
     def _rebuild(self, force: bool = False) -> None:
@@ -1066,6 +1107,8 @@ class FloatingOverlay(QWidget):
             self._champ_view()
         elif self.tab == "augment":
             self._augment_view()
+        elif self.tab == "live":
+            self._live_view()
         else:
             self._build_view()
         meta = (self.snap or {}).get("meta") or {}
@@ -1276,8 +1319,15 @@ class FloatingOverlay(QWidget):
 
     def _build_view(self) -> None:
         active = self._active()
+        rec = (self.live_data or {}).get("recommendation")
+        if rec and (
+            not active
+            or int(rec.get("champion_id") or 0) == int((active.get("champion") or {}).get("id") or 0)
+        ):
+            self._live_build_card(rec)
         if not active:
-            self.content_layout.addWidget(_label("先选择英雄，再查看出装。", "Muted", wrap=True))
+            if not rec:
+                self.content_layout.addWidget(_label("先选择英雄，再查看出装。", "Muted", wrap=True))
             return
         c = active["champion"]
         build = active.get("build")
@@ -1316,6 +1366,154 @@ class FloatingOverlay(QWidget):
         self.content_layout.addWidget(_label(f"加点：{skill}（通用模板）", "Muted", wrap=True))
         if build.get("notes"):
             self.content_layout.addWidget(_label(build["notes"], "Muted", wrap=True))
+
+    def _live_build_card(self, rec: dict[str, Any]) -> None:
+        card = QFrame()
+        card.setObjectName("Card")
+        card.setStyleSheet("QFrame#Card { border: 1px solid #C8AA6E88; background: #142033; border-radius: 11px; }")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(9, 8, 9, 8)
+        layout.setSpacing(5)
+        head = QHBoxLayout()
+        head.setSpacing(5)
+        head.addWidget(_label("本局动态建议", "Section"))
+        head.addWidget(_chip(rec.get("recommended_route_label") or "常规", COLORS["gold2"]))
+        gold = float(rec.get("current_gold") or 0)
+        if gold > 0:
+            head.addWidget(_chip(f"{int(gold):,}G", COLORS["green"]))
+        head.addStretch(1)
+        layout.addLayout(head)
+
+        if rec.get("route_reason"):
+            layout.addWidget(_label(rec["route_reason"], "Muted", wrap=True))
+
+        ctx = rec.get("context") or {}
+        badges = ctx.get("threat_badges") or []
+        if badges:
+            brow = QHBoxLayout()
+            brow.setSpacing(4)
+            for badge in badges[:3]:
+                brow.addWidget(_chip(str(badge), COLORS["teal"]))
+            brow.addStretch(1)
+            layout.addLayout(brow)
+
+        for alert in (rec.get("alerts") or [])[:2]:
+            color = COLORS["gold2"] if alert.get("level") == "warn" else COLORS["teal"]
+            lbl = _label(f"• {alert.get('title', '')}：{alert.get('detail', '')}", "Muted", wrap=True)
+            lbl.setStyleSheet(f"font-size: 10px; color: {color};")
+            layout.addWidget(lbl)
+
+        comps = rec.get("quick_components") or []
+        if comps:
+            layout.addWidget(_label("急需小件", "Section"))
+            for item in comps[:2]:
+                suffix = " · 可买" if item.get("affordable") else ""
+                reasons = "；".join(item.get("reasons") or [])
+                row = _label(f"{item.get('name', '')}（{item.get('price', 0)}G{suffix}）：{reasons}", "Muted", wrap=True)
+                if item.get("affordable"):
+                    row.setStyleSheet(f"font-size: 10px; color: {COLORS['green']};")
+                layout.addWidget(row)
+
+        if not rec.get("boots_owned") and (rec.get("boots") or []):
+            boot = rec["boots"][0]
+            reasons = "；".join(boot.get("reasons") or [])
+            layout.addWidget(_label(f"鞋子：{boot.get('name', '')}（{reasons}）", "Muted", wrap=True))
+
+        next_items = rec.get("next_items") or []
+        if next_items:
+            layout.addWidget(_label("下一步推荐", "Section"))
+            for idx, item in enumerate(next_items[:3], 1):
+                suffix = " · 可买" if item.get("affordable") else ""
+                reasons = "；".join(item.get("reasons") or [])
+                layout.addWidget(
+                    _label(
+                        f"{idx}. [{item.get('role', '核心')}] {item.get('name', '')}（{item.get('price', 0)}G{suffix}）· {reasons}",
+                        "HeroTitle",
+                        wrap=True,
+                    )
+                )
+        self.content_layout.addWidget(card)
+
+    def _live_view(self) -> None:
+        live = (self.live_data or {}).get("live") or {}
+        rec = (self.live_data or {}).get("recommendation") or {}
+        if not live.get("available"):
+            card = QFrame()
+            card.setObjectName("Card")
+            layout = QVBoxLayout(card)
+            layout.setContentsMargins(12, 14, 12, 14)
+            layout.setSpacing(5)
+            layout.addWidget(_label("等待选人或对局", "Section", align=Qt.AlignmentFlag.AlignCenter))
+            layout.addWidget(
+                _label(
+                    live.get("error") or "进入对局后将只读展示敌我英雄与实时装备；选人阶段读取 LCU 已公开数据。",
+                    "Muted",
+                    wrap=True,
+                    align=Qt.AlignmentFlag.AlignCenter,
+                )
+            )
+            self.content_layout.addWidget(card)
+            return
+
+        ctx = rec.get("context") or {}
+        threat_map = {int(t.get("champion_id") or 0): t for t in (ctx.get("enemy_threats") or [])}
+        if ctx.get("enemy_known_count"):
+            ad_p = round(float(ctx.get("enemy_ad_share") or 0.5) * 100)
+            ap_p = max(0, 100 - ad_p)
+            self.content_layout.addWidget(_label(f"敌方伤害构成：物理 {ad_p}% / 法术 {ap_p}%", "Section"))
+        badges = ctx.get("threat_badges") or []
+        if badges:
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            for badge in badges[:4]:
+                row.addWidget(_chip(str(badge), COLORS["gold2"]))
+            row.addStretch(1)
+            self.content_layout.addLayout(row)
+
+        def render_team(title: str, team: dict[str, Any], *, is_enemy: bool) -> None:
+            players = team.get("players") or []
+            hidden = int(team.get("hidden_count") or 0)
+            self.content_layout.addWidget(
+                _label(f"{title}（{len(players)} 位" + (f" · {hidden} 位未公开" if hidden else "") + "）", "Section")
+            )
+            if not players:
+                self.content_layout.addWidget(
+                    _label(
+                        "敌方英雄尚未在客户端公开，不伪造数据。" if hidden else "暂无数据。",
+                        "Muted",
+                        wrap=True,
+                    )
+                )
+                return
+            for p in players:
+                card = QFrame()
+                card.setObjectName("Card")
+                t = threat_map.get(int(p.get("champion_id") or 0)) if is_enemy else None
+                if is_enemy and t and float(t.get("threat_weight") or 1.0) >= 1.25:
+                    card.setStyleSheet("QFrame#Card { border: 1px solid #D9B86C; background: #192130; border-radius: 9px; }")
+                lay = QVBoxLayout(card)
+                lay.setContentsMargins(8, 6, 8, 6)
+                lay.setSpacing(3)
+                top = QHBoxLayout()
+                top.setSpacing(5)
+                name = str(p.get("champion_name") or "未知") + (" [我]" if p.get("is_self") else "")
+                top.addWidget(_label(name, "Section"))
+                if t and t.get("detected_style_label"):
+                    top.addWidget(_chip(t["detected_style_label"], COLORS["red"] if t.get("off_meta") else COLORS["muted"]))
+                top.addStretch(1)
+                top.addWidget(_label(f"Lv.{p.get('level', 1)} · {p.get('kda_label', '0/0/0')}", "Muted"))
+                lay.addLayout(top)
+                items = [i.get("name", "") for i in (p.get("items") or []) if not i.get("consumable")]
+                spells = " / ".join(p.get("summoner_spells") or [])
+                line = " + ".join(items) if items else "暂无可见装备"
+                if spells:
+                    line = f"[{spells}] {line}"
+                lay.addWidget(_label(line, "Muted", wrap=True))
+                self.content_layout.addWidget(card)
+
+        render_team("敌方阵容与装备", live.get("enemy_team") or {}, is_enemy=True)
+        render_team("己方阵容与装备", live.get("my_team") or {}, is_enemy=False)
+        self.content_layout.addWidget(_label("仅读取客户端已公开信息（≤1次/秒）。", "Muted", wrap=True))
 
     def _item_section(self, title: str, items: list[dict[str, Any]]) -> None:
         self.content_layout.addWidget(_label(title, "Section"))
@@ -1634,6 +1832,7 @@ class ApiClient(QWidget):
 
     snapshot_ready = Signal(dict)
     snapshot_failed = Signal(str)
+    live_ready = Signal(dict)
     scan_ready = Signal(dict)
     scan_failed = Signal(str)
     champion_ready = Signal(dict)
@@ -1644,6 +1843,7 @@ class ApiClient(QWidget):
         self.base = base
         self.manager = QNetworkAccessManager(self)
         self._snapshot_pending = False
+        self._live_pending = False
         self._scan_pending = False
 
     def _request(self, path: str, method: str = "get", body: dict[str, Any] | None = None) -> QNetworkReply:
@@ -1670,6 +1870,27 @@ class ApiClient(QWidget):
             self.snapshot_ready.emit(data)
         except Exception as exc:
             self.snapshot_failed.emit(str(exc))
+        finally:
+            reply.deleteLater()
+
+    def get_live(self, champion_id: int | None = None) -> None:
+        if self._live_pending:
+            return
+        self._live_pending = True
+        path = "/live?include_build=1"
+        if champion_id:
+            path += f"&champion={quote(str(champion_id))}"
+        reply = self._request(path)
+        reply.finished.connect(lambda: self._live_done(reply))
+
+    def _live_done(self, reply: QNetworkReply) -> None:
+        self._live_pending = False
+        try:
+            data = json.loads(bytes(reply.readAll()).decode("utf-8") or "{}")
+            if reply.error() == QNetworkReply.NetworkError.NoError and data:
+                self.live_ready.emit(data)
+        except Exception:
+            pass
         finally:
             reply.deleteLater()
 
@@ -1739,7 +1960,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api", default="http://127.0.0.1:8123")
     parser.add_argument("--pid-file", default="")
     parser.add_argument("--expanded", action="store_true")
-    parser.add_argument("--tab", choices=("champ", "augment", "build"), default="champ")
+    parser.add_argument("--tab", choices=("champ", "augment", "build", "live"), default="champ")
     parser.add_argument("--screenshot", default="")
     parser.add_argument("--quit-after", type=float, default=0.0)
     args = parser.parse_args(argv)

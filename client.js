@@ -13,6 +13,7 @@ window.__ModuleLoader__.load({
       { id: 'champ', label: '选人' },
       { id: 'augment', label: '推荐海克斯' },
       { id: 'build', label: '出装' },
+      { id: 'live', label: '对方阵容' },
     ]
     const TIER = {
       T0: { color: '#B8862F', bg: 'rgba(184,134,47,.12)' },
@@ -348,6 +349,239 @@ window.__ModuleLoader__.load({
           : null)
     }
 
+    function DamageSplitBar({ adShare = 0.5, apShare = 0.5, label = '敌方伤害构成' }) {
+      const adPct = Math.round(Math.max(0, Math.min(1, Number(adShare) || 0)) * 100)
+      const apPct = Math.max(0, 100 - adPct)
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+        h('div', { style: { ...S.row, justifyContent: 'space-between', fontSize: 11.5 } },
+          h('span', { style: S.muted }, label),
+          h('span', { style: { fontVariantNumeric: 'tabular-nums' } },
+            h('span', { style: { color: '#D97736', fontWeight: 650 } }, `物理 ${adPct}%`),
+            h('span', { style: S.muted }, ' / '),
+            h('span', { style: { color: '#5D87E6', fontWeight: 650 } }, `法术 ${apPct}%`))),
+        h('div', { style: { ...S.bar, height: 6, display: 'flex' } },
+          h('div', { style: { width: `${adPct}%`, background: '#D97736' } }),
+          h('div', { style: { width: `${apPct}%`, background: '#5D87E6' } })))
+    }
+
+    function LiveBuildPanel({ recommendation, styleOverride, onStyleChange, selectedAugs, onClearAugs }) {
+      if (!recommendation) return null
+      const r = recommendation
+      const ctx = r.context || {}
+      const styleOptions = [
+        ['', '自动路线'],
+        ['ad_crit', 'AD暴击'],
+        ['ad_onhit', 'AD特效'],
+        ['ad_lethality', 'AD穿甲'],
+        ['ad_bruiser', 'AD战士'],
+        ['ap_burst', 'AP爆发'],
+        ['ap_dps', 'AP持续'],
+        ['tank', '坦克'],
+        ['enchanter', '软辅'],
+      ]
+      const roleTone = role => role === '针对' ? 'gold' : role === '保命' ? 'green' : role === '小件' ? 'red' : 'normal'
+      return h('div', { style: { ...S.card, padding: 13, display: 'flex', flexDirection: 'column', gap: 10 } },
+        h('div', { style: { ...S.row, justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 } },
+          h('div', { style: { ...S.row, gap: 7, flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 14, fontWeight: 700 } }, '对局动态出装建议'),
+            h(Chip, { tone: 'gold' }, r.recommended_route_label || r.detected_style_label || '常规'),
+            r.style_locked ? h(Chip, null, '路线已成型') : null,
+            r.current_gold > 0 ? h(Chip, { tone: 'green' }, `当前 ${Math.floor(r.current_gold).toLocaleString('en-US')}G`) : null),
+          h('div', { style: { ...S.row, gap: 6 } },
+            h('select', {
+              value: styleOverride || '',
+              'aria-label': '出装路线偏好',
+              onChange: event => onStyleChange(event.target.value),
+              style: {
+                ...S.btn, padding: '3px 7px', fontSize: 11.5,
+                background: 'var(--dsw-alias-card-fill, transparent)',
+              },
+            }, styleOptions.map(([val, text]) => h('option', { key: val || 'auto', value: val }, text))))),
+
+        r.route_reason ? h('div', { style: { fontSize: 12.5 } }, r.route_reason) : null,
+
+        ctx.enemy_known_count > 0
+          ? h(DamageSplitBar, { adShare: ctx.enemy_ad_share, apShare: ctx.enemy_ap_share })
+          : null,
+
+        ctx.threat_badges?.length
+          ? h('div', { style: { ...S.wrap, gap: 5 } },
+              ctx.threat_badges.map(badge => h(Chip, {
+                key: badge,
+                tone: badge.includes('高回复') || badge.includes('高暴击') || badge.includes('多硬控') ? 'gold' : 'normal',
+              }, badge)))
+          : null,
+
+        selectedAugs?.length
+          ? h('div', { style: { ...S.wrap, gap: 5 } },
+              h('span', { style: S.muted }, '已联动海克斯：'),
+              selectedAugs.map(name => h(Chip, { key: name, tone: 'gold' }, name)),
+              h('button', { type: 'button', style: { ...S.btn, padding: '1px 7px', fontSize: 11 }, onClick: onClearAugs }, '清空'))
+          : null,
+
+        r.alerts?.length
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5 } },
+              r.alerts.map((alert, idx) => h('div', {
+                key: idx,
+                style: {
+                  ...S.banner,
+                  ...(alert.level === 'warn'
+                    ? { borderColor: 'rgba(200,120,50,.45)', background: 'rgba(200,120,50,.10)' }
+                    : { borderColor: 'rgba(60,140,180,.32)', background: 'rgba(60,140,180,.07)' }),
+                },
+              },
+                h('span', { style: { fontWeight: 700, marginRight: 6 } }, alert.title),
+                h('span', null, alert.detail))))
+          : null,
+
+        r.quick_components?.length
+          ? h('div', null,
+              h('div', { style: S.section },
+                h('span', { style: S.sectionTitle }, '急需过渡小件'),
+                h('span', { style: S.muted }, '先卡住关键克制，不必急合大件')),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                r.quick_components.map(item => h('div', {
+                  key: 'comp-' + item.id,
+                  style: {
+                    ...S.card, padding: '8px 10px',
+                    borderColor: item.affordable ? 'rgba(47,158,98,.55)' : undefined,
+                  },
+                },
+                  h('div', { style: { ...S.row, gap: 6, flexWrap: 'wrap' } },
+                    h(ItemChip, { item: { id: item.id, name: item.name, total: item.price } }),
+                    h(Chip, { tone: 'red' }, `${item.price}G`),
+                    item.affordable ? h(Chip, { tone: 'green' }, '当前可买') : null,
+                    item.upgrade_to?.length ? h('span', { style: S.muted }, `→ ${item.upgrade_to.join(' / ')}`) : null),
+                  h('div', { style: { ...S.muted, marginTop: 4 } }, (item.reasons || []).join('；'))))))
+          : null,
+
+        r.boots?.length
+          ? h('div', null,
+              h('div', { style: S.section },
+                h('span', { style: S.sectionTitle }, '鞋子建议'),
+                h('span', { style: S.muted }, r.boots_owned ? '已拥有成品鞋' : '结合敌方伤害与控制')),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5 } },
+                r.boots.map(boot => h('div', {
+                  key: 'boot-' + boot.id,
+                  style: { ...S.row, gap: 8, flexWrap: 'wrap', padding: '5px 8px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.18))' },
+                },
+                  h(ItemChip, { item: { id: boot.id, name: boot.name, total: boot.price } }),
+                  boot.owned ? h(Chip, { tone: 'green' }, '已拥有') : h('span', { style: S.muted }, `${boot.price}G`),
+                  !boot.owned && boot.affordable ? h(Chip, { tone: 'green' }, '可买') : null,
+                  h('span', { style: { ...S.muted, flex: 1, minWidth: 140 } }, (boot.reasons || []).join('；'))))))
+          : null,
+
+        r.next_items?.length
+          ? h('div', null,
+              h('div', { style: S.section },
+                h('span', { style: S.sectionTitle }, '下一步推荐成装'),
+                h('span', { style: S.muted }, '已排除已购与互斥唯一被动')),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                r.next_items.map((item, idx) => h('div', {
+                  key: 'next-' + item.id,
+                  style: {
+                    ...S.card, padding: '8px 10px',
+                    ...(idx === 0 ? { borderColor: 'rgba(184,134,47,.55)' } : {}),
+                  },
+                },
+                  h('div', { style: { ...S.row, gap: 6, flexWrap: 'wrap' } },
+                    h('span', { style: { fontWeight: 700, fontSize: 11.5, minWidth: 16 } }, `${idx + 1}.`),
+                    h(ItemChip, { item: { id: item.id, name: item.name, total: item.price } }),
+                    h(Chip, { tone: roleTone(item.role) }, item.role),
+                    h('span', { style: S.muted }, `${item.price}G`),
+                    item.affordable ? h(Chip, { tone: 'green' }, '当前可买') : null,
+                    h('span', { style: { flex: 1 } }),
+                    h('span', { style: { fontWeight: 700, fontVariantNumeric: 'tabular-nums' } }, `${Math.round(item.score)} 分`)),
+                  h('div', { style: { ...S.muted, marginTop: 4 } }, (item.reasons || []).join('；'))))))
+          : null,
+
+        r.note ? h('div', { style: { ...S.muted, fontSize: 11.5 } }, r.note) : null)
+    }
+
+    function LiveTeamCard({ title, team, threatMap, isEnemy }) {
+      const players = team?.players || []
+      const hidden = Number(team?.hidden_count || 0)
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 7 } },
+        h('div', { style: S.section },
+          h('span', { style: S.sectionTitle }, title),
+          h('span', { style: S.muted }, players.length
+            ? `${players.length} 位${hidden > 0 ? ` · ${hidden} 位未公开` : ''}`
+            : (hidden > 0 ? `客户端未公开（${hidden} 位）` : '暂无数据'))),
+        players.length
+          ? players.map((p, idx) => {
+              const threat = threatMap?.get(p.champion_id)
+              const items = (p.items || []).filter(i => !i.consumable)
+              return h('div', {
+                key: `${p.champion_id}-${idx}`,
+                style: {
+                  ...S.card, padding: '9px 11px',
+                  ...(p.is_self ? { borderColor: 'var(--dsw-alias-brand-primary, #0F8A9D)' } : {}),
+                  ...(isEnemy && threat && threat.threat_weight >= 1.25 ? { borderColor: 'rgba(200,120,50,.55)' } : {}),
+                },
+              },
+                h('div', { style: { ...S.row, gap: 8, flexWrap: 'wrap' } },
+                  h(Avatar, { name: p.champion_name, size: 30, tier: threat?.threat_weight >= 1.25 ? 'T0' : 'T2' }),
+                  h('div', { style: { minWidth: 110, flex: '0 1 auto' } },
+                    h('div', { style: { ...S.row, gap: 5 } },
+                      h('span', { style: { fontWeight: 700 } }, p.champion_name || '未知英雄'),
+                      p.is_self ? h(Chip, { tone: 'green' }, '我') : null,
+                      threat?.off_meta ? h(Chip, { tone: 'red' }, threat.detected_style_label) : (
+                        threat ? h(Chip, null, threat.detected_style_label) : null
+                      )),
+                    h('div', { style: S.muted },
+                      `Lv.${p.level} · ${p.kda_label}`
+                      + (p.summoner_spells?.length ? ` · ${p.summoner_spells.join('/')}` : '')
+                      + (p.item_gold ? ` · ${p.item_gold.toLocaleString('en-US')}G` : ''))),
+                  h('div', { style: { ...S.wrap, gap: 4, flex: 1, justifyContent: 'flex-end' } },
+                    items.length
+                      ? items.map((item, iIdx) => h(ItemChip, {
+                          key: `${item.id}-${item.slot}-${iIdx}`,
+                          item: { id: item.id, name: item.name, total: item.price },
+                        }))
+                      : h('span', { style: S.muted }, '暂无可见装备'))),
+                threat?.tags?.length
+                  ? h('div', { style: { ...S.wrap, gap: 4, marginTop: 6 } },
+                      threat.tags.map(tag => h(Chip, { key: tag, tone: tag === '非常规出装' ? 'red' : 'normal' }, tag)))
+                  : null)
+            })
+          : h('div', { style: { ...S.card, padding: 14 } },
+              h('div', { style: S.muted }, hidden > 0
+                ? '选人阶段敌方英雄在客户端未公开，插件不伪造敌方数据；进入对局加载完成后自动展示。'
+                : '当前没有读取到该阵营数据。')))
+    }
+
+    function LiveView({ liveData, onOpenBuild }) {
+      const live = liveData?.live
+      const rec = liveData?.recommendation
+      if (!live?.available) {
+        return h('div', { style: { ...S.card, padding: 18, textAlign: 'center' } },
+          h('div', { style: { fontWeight: 650, marginBottom: 6 } }, '等待选人或进入对局'),
+          h('div', { style: S.muted }, live?.error || '进入对局后将通过 Riot Live Client Data（2999 端口）只读获取双方英雄、等级、KDA 与当前装备；选人阶段优先展示 LCU 已公开信息。'))
+      }
+      const ctx = rec?.context || {}
+      const threatMap = new Map((ctx.enemy_threats || []).map(item => [item.champion_id, item]))
+      const mins = Math.floor((live.game_time || 0) / 60)
+      const secs = String(Math.floor((live.game_time || 0) % 60)).padStart(2, '0')
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h('div', { style: { ...S.card, padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 8 } },
+          h('div', { style: { ...S.row, justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 } },
+            h('div', { style: { ...S.row, gap: 6, flexWrap: 'wrap' } },
+              h(Chip, { tone: live.in_game ? 'green' : 'gold' }, live.in_game ? `对局实时 · ${mins}:${secs}` : '选人阶段 · LCU'),
+              live.current_gold > 0 ? h(Chip, { tone: 'gold' }, `金币 ${Math.floor(live.current_gold).toLocaleString('en-US')}G`) : null,
+              live.stale ? h(Chip, { tone: 'red' }, '暂用缓存') : null),
+            h('button', { type: 'button', style: S.primary, onClick: onOpenBuild }, '查看动态出装建议')),
+          ctx.enemy_known_count > 0
+            ? h(DamageSplitBar, { adShare: ctx.enemy_ad_share, apShare: ctx.enemy_ap_share })
+            : null,
+          ctx.threat_badges?.length
+            ? h('div', { style: { ...S.wrap, gap: 5 } },
+                ctx.threat_badges.map(badge => h(Chip, { key: badge, tone: 'normal' }, badge)))
+            : null),
+        h(LiveTeamCard, { title: '敌方阵容与装备（只读）', team: live.enemy_team, threatMap, isEnemy: true }),
+        h(LiveTeamCard, { title: '己方阵容与装备（只读）', team: live.my_team, threatMap: null, isEnemy: false }),
+        h('div', { style: S.muted }, '仅读取客户端记分板已公开信息（每秒最多刷新一次），不读内存、不伪造未公开敌方数据。'))
+    }
+
     function BuildView({ summary }) {
       if (!summary?.build) return h('div', { style: { ...S.card, padding: 16 } }, h('div', { style: S.muted }, '该英雄暂无出装数据。'))
       const b = summary.build
@@ -432,6 +666,9 @@ window.__ModuleLoader__.load({
       const [lcuPathBusy, setLcuPathBusy] = useState(false)
       const [lcuPathError, setLcuPathError] = useState('')
       const [lcuPathSaved, setLcuPathSaved] = useState(false)
+      const [liveData, setLiveData] = useState(null)
+      const [styleOverride, setStyleOverride] = useState('')
+      const [selectedAugs, setSelectedAugs] = useState([])
       const lastScanRef = useRef(0)
       const myIdRef = useRef(0)
 
@@ -528,9 +765,41 @@ window.__ModuleLoader__.load({
           setEvals([])
           setDetected([])
           setScanError('')
+          setStyleOverride('')
+          setSelectedAugs([])
           if (myId) setTab('champ')
         }
       }, [myId])
+
+      const previewCid = preview?.champion?.id || ''
+      const selectedAugsKey = selectedAugs.join(',')
+      useEffect(() => {
+        if (!serviceOn) {
+          setLiveData(null)
+          return
+        }
+        let alive = true
+        const pullLive = async () => {
+          try {
+            const q = new URLSearchParams({ include_build: '1' })
+            if (previewCid) q.set('champion', String(previewCid))
+            if (selectedAugsKey) q.set('augments', selectedAugsKey)
+            if (styleOverride) q.set('style', styleOverride)
+            const data = await get(`/live?${q}`, 6000)
+            if (alive) setLiveData(data)
+          } catch {
+            /* keep previous live data on transient failure */
+          }
+        }
+        pullLive()
+        const timer = setInterval(pullLive, 2500)
+        return () => { alive = false; clearInterval(timer) }
+      }, [serviceOn, previewCid, selectedAugsKey, styleOverride])
+
+      const toggleSelectedAugment = name => {
+        if (!name) return
+        setSelectedAugs(prev => prev.includes(name) ? prev.filter(item => item !== name) : [...prev.slice(-3), name])
+      }
 
       const active = preview || snap?.my_champion || null
       const lcu = snap?.lcu || {}
@@ -976,7 +1245,10 @@ window.__ModuleLoader__.load({
           TABS.map(item => h('button', {
             key: item.id, style: S.tab(tab === item.id), onClick: () => setTab(item.id),
             role: 'tab', 'aria-selected': tab === item.id, type: 'button',
-          }, item.label, item.id === 'augment' && evals.length ? ' ●' : ''))),
+          },
+            item.label,
+            item.id === 'augment' && evals.length ? ' ●' : '',
+            item.id === 'live' && liveData?.live?.in_game ? ' ●' : ''))),
 
         h('div', { style: S.body },
           tab === 'champ'
@@ -1017,6 +1289,19 @@ window.__ModuleLoader__.load({
                         h('div', { style: S.section },
                           h('span', { style: S.sectionTitle }, `本局识别 · ${scanChampionName}`),
                           h('span', { style: S.muted }, `${evals.length} 张 · 按推荐度排序${scanAt ? ' · ' + new Date(scanAt * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''}`)),
+                        h('div', { style: { ...S.wrap, gap: 5 } },
+                          h('span', { style: S.muted }, '点击标记已选海克斯（联动出装）：'),
+                          evals.map(item => h('button', {
+                            key: 'pick-aug-' + item.augment.id,
+                            type: 'button',
+                            onClick: () => toggleSelectedAugment(item.augment.name),
+                            style: {
+                              ...S.chip,
+                              cursor: 'pointer',
+                              background: selectedAugs.includes(item.augment.name) ? 'rgba(184,134,47,.18)' : 'transparent',
+                              borderColor: selectedAugs.includes(item.augment.name) ? '#B8862F' : undefined,
+                            },
+                          }, `${selectedAugs.includes(item.augment.name) ? '✓ ' : '+ '}${item.augment.name}`))),
                         evals.map(item => h(Candidate, { key: 'scan-' + item.augment.id, item })),
                         h('div', { style: S.muted },
                           '本局识别按当前客户端英雄评分；推荐分 = 英雄专属胜率（向全服收缩）+ 全服强度。'))
@@ -1040,17 +1325,28 @@ window.__ModuleLoader__.load({
                   h('div', { style: S.muted },
                     '推荐分 = 英雄专属胜率（向全服收缩）+ 全服强度；低样本会被压低。'
                     + ' 差值单位为百分点。'))
-              : h(React.Fragment, null,
-                  active
-                    ? h('div', { style: { ...S.row, gap: 7, marginBottom: 2 } },
-                        h(Avatar, { name: active.champion.name, size: 30, tier: active.champion.tier }),
-                        h('span', { style: { fontWeight: 700 } }, active.champion.name),
-                        h(Tier, { tier: active.champion.tier }),
-                        preview ? h('button', { style: { ...S.btn, padding: '2px 8px', fontSize: 11 }, onClick: resetPreview }, '返回我的英雄') : null)
-                    : h('div', { style: { ...S.card, padding: 18, textAlign: 'center' } },
-                        h('div', { style: { fontWeight: 650, marginBottom: 5 } }, '还没有选择英雄'),
-                        h('div', { style: S.muted }, '等待 LCU 选人，或在上方搜索英雄后查看出装。')),
-                  active ? h(BuildView, { summary: active }) : null)),
+              : tab === 'build'
+                ? h(React.Fragment, null,
+                    active
+                      ? h('div', { style: { ...S.row, gap: 7, marginBottom: 2 } },
+                          h(Avatar, { name: active.champion.name, size: 30, tier: active.champion.tier }),
+                          h('span', { style: { fontWeight: 700 } }, active.champion.name),
+                          h(Tier, { tier: active.champion.tier }),
+                          preview ? h('button', { style: { ...S.btn, padding: '2px 8px', fontSize: 11 }, onClick: resetPreview }, '返回我的英雄') : null)
+                      : h('div', { style: { ...S.card, padding: 18, textAlign: 'center' } },
+                          h('div', { style: { fontWeight: 650, marginBottom: 5 } }, '还没有选择英雄'),
+                          h('div', { style: S.muted }, '等待 LCU 选人，或在上方搜索英雄后查看出装。')),
+                    liveData?.recommendation && (!active || liveData.recommendation.champion_id === active.champion.id)
+                      ? h(LiveBuildPanel, {
+                          recommendation: liveData.recommendation,
+                          styleOverride,
+                          onStyleChange: setStyleOverride,
+                          selectedAugs,
+                          onClearAugs: () => setSelectedAugs([]),
+                        })
+                      : null,
+                    active ? h(BuildView, { summary: active }) : null)
+                : h(LiveView, { liveData, onOpenBuild: () => setTab('build') })),
 
         h('div', {
           style: {
