@@ -400,6 +400,21 @@ window.__ModuleLoader__.load({
 
         r.route_reason ? h('div', { style: { fontSize: 12.5 } }, r.route_reason) : null,
 
+        ctx.threat_pattern_label
+          ? h('div', {
+              style: {
+                ...S.banner,
+                ...(ctx.threat_pattern === 'multi_carry'
+                  ? { borderColor: 'rgba(200,80,80,.42)', background: 'rgba(200,80,80,.08)' }
+                  : ctx.threat_pattern === 'single_carry'
+                    ? { borderColor: 'rgba(184,134,47,.45)', background: 'rgba(184,134,47,.09)' }
+                    : { borderColor: 'rgba(47,158,98,.35)', background: 'rgba(47,158,98,.07)' }),
+              },
+            },
+              h('span', { style: { fontWeight: 700, marginRight: 6 } }, `策略 · ${ctx.threat_pattern_label}`),
+              ctx.strategy_advice ? h('span', null, ctx.strategy_advice) : null)
+          : null,
+
         ctx.enemy_known_count > 0
           ? h(DamageSplitBar, { adShare: ctx.enemy_ad_share, apShare: ctx.enemy_ap_share })
           : null,
@@ -1336,7 +1351,7 @@ window.__ModuleLoader__.load({
                       : h('div', { style: { ...S.card, padding: 18, textAlign: 'center' } },
                           h('div', { style: { fontWeight: 650, marginBottom: 5 } }, '还没有选择英雄'),
                           h('div', { style: S.muted }, '等待 LCU 选人，或在上方搜索英雄后查看出装。')),
-                    liveData?.recommendation && (!active || liveData.recommendation.champion_id === active.champion.id)
+                    liveData?.recommendation && (!preview || liveData.recommendation.champion_id === preview.champion.id)
                       ? h(LiveBuildPanel, {
                           recommendation: liveData.recommendation,
                           styleOverride,
@@ -1344,7 +1359,9 @@ window.__ModuleLoader__.load({
                           selectedAugs,
                           onClearAugs: () => setSelectedAugs([]),
                         })
-                      : null,
+                      : (liveData?.live?.in_game && !preview
+                          ? h('div', { style: S.banner }, '已检测到对局中，但尚未定位到己方英雄（请确认客户端已加载完成或检查对方阵容页签）。')
+                          : null),
                     active ? h(BuildView, { summary: active }) : null)
                 : h(LiveView, { liveData, onOpenBuild: () => setTab('build') })),
 

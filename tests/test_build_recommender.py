@@ -262,3 +262,46 @@ def test_augment_synergy_and_ally_aura_deduplication(real_repo: StatsRepository)
     hp_items = {"3083", "3084", "2501", "3748"}
     assert any(item.id in hp_items for item in rec_aug.next_items[:3])
     assert any("海克斯" in reason for item in rec_aug.next_items for reason in item.reasons)
+
+
+def test_single_carry_enemy_prioritizes_core_and_dive_instead_of_defense(real_repo: StatsRepository) -> None:
+    """Scenario 8: Only ONE fed enemy carry -> advise kill/dive single carry, prioritize core items."""
+    me = _player(real_repo, "Ahri", items=("3118",), is_self=True)
+    allies = [_player(real_repo, "Ornn"), _player(real_repo, "Jhin")]
+    enemies = [
+        _player(real_repo, "Jinx", items=("3031", "3085", "3006"), kills=10, deaths=1, assists=4, is_enemy=True),
+        _player(real_repo, "Lux", items=("3802",), kills=0, deaths=6, assists=2, is_enemy=True),
+        _player(real_repo, "Soraka", items=("6617",), kills=0, deaths=4, assists=10, is_enemy=True),
+        _player(real_repo, "Braum", items=("3190",), kills=0, deaths=5, assists=9, is_enemy=True),
+        _player(real_repo, "Malphite", items=("3068",), kills=1, deaths=5, assists=6, is_enemy=True),
+    ]
+    rec = recommend_build(_match(me, allies, enemies, gold=2000.0), real_repo)
+    assert rec is not None
+    assert rec.context.threat_pattern == "single_carry"
+    assert "单核" in rec.context.threat_pattern_label
+    assert "金克丝" in rec.context.carry_threats
+    assert "先杀" in rec.context.strategy_advice or "切" in rec.context.strategy_advice
+    # Core items must stay at the top; no defensive detour or distracting components.
+    assert rec.next_items[0].role == "核心"
+    assert rec.next_items[1].role == "核心"
+    assert rec.quick_components == ()
+
+
+def test_normal_balanced_match_strictly_prioritizes_core_items(real_repo: StatsRepository) -> None:
+    """Scenario 9: Early/normal match with no multi-carry overwhelm -> pure core build priority."""
+    me = _player(real_repo, "Yasuo", items=(), is_self=True)
+    allies = [_player(real_repo, "Ahri"), _player(real_repo, "Braum")]
+    enemies = [
+        _player(real_repo, "Jinx", items=(), kills=1, deaths=1, assists=1, is_enemy=True),
+        _player(real_repo, "Lux", items=(), kills=1, deaths=1, assists=2, is_enemy=True),
+        _player(real_repo, "LeeSin", items=(), kills=1, deaths=1, assists=1, is_enemy=True),
+        _player(real_repo, "Nautilus", items=(), kills=0, deaths=1, assists=2, is_enemy=True),
+        _player(real_repo, "Nami", items=(), kills=0, deaths=1, assists=2, is_enemy=True),
+    ]
+    rec = recommend_build(_match(me, allies, enemies, gold=1400.0), real_repo)
+    assert rec is not None
+    assert rec.context.threat_pattern == "normal"
+    assert "优先核心装" in rec.context.threat_pattern_label
+    assert rec.quick_components == ()
+    assert all(item.role == "核心" for item in rec.next_items[:3])
+

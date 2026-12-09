@@ -8,9 +8,10 @@ per second with short timeouts and graceful fallback when no match is active.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import requests
@@ -48,6 +49,32 @@ _RAW_SPELL_MAP = {
     "summonersmite": "惩戒",
 }
 
+# Localization / resource key words that appear inside rawChampionName and must
+# NEVER be treated as champion names (e.g. "Name" -> fuzzy "Nami", "Skin" -> "Sion").
+_RAW_RESERVED_TOKENS = frozenset(
+    {
+        "game",
+        "character",
+        "characters",
+        "displayname",
+        "name",
+        "skin",
+        "title",
+        "champion",
+        "tft",
+        "base",
+        "default",
+        "generatedtip",
+        "localized",
+    }
+)
+
+_RAW_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^game_character_(?:skin_)?displayname_([A-Za-z0-9]+)", re.IGNORECASE),
+    re.compile(r"^characters?_([A-Za-z0-9]+)_(?:name|displayname|title)$", re.IGNORECASE),
+    re.compile(r"^characters?/([A-Za-z0-9]+)", re.IGNORECASE),
+)
+
 
 def _safe_int(value: Any, default: int = 0) -> int:
     try:
@@ -64,16 +91,100 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
 
 
 def _normalize_identity(value: Any) -> str:
-    return str(value or "").strip().casefold()
+    text = str(value or "").strip().casefold()
+    if "#" in text:
+        left, right = text.split("#", 1)
+        return f"{left.strip()}#{right.strip()}"
+    return text
+
+
+def _split_identity(value: Any) -> tuple[str, str]:
+    """Return ``(full_key, base_name_without_tag)`` for Riot ID / summoner matching."""
+
+    norm = _normalize_identity(value)
+    if not norm:
+        return "", ""
+    if "#" in norm:
+        base, tag = norm.split("#", 1)
+        return (f"{base}#{tag}" if tag else base), base
+    return norm, norm
+
+
+def _collect_identity_keys(
+    source: dict[str, Any] | None = None,
+    *,
+    extra_hints: str | Iterable[str] = (),
+) -> tuple[set[str], set[str]]:
+    """Extract ``(full_keys, base_keys)`` from Riot player objects and LCU hints."""
+
+    full_keys: set[str] = set()
+    base_keys: set[str] = set()
+
+    def add(raw: Any) -> None:
+        full, base = _split_identity(raw)
+        if full:
+            full_keys.add(full)
+        if base:
+            base_keys.add(base)
+
+    if isinstance(source, dict):
+        for field_name in ("riotId", "summonerName", "riotIdGameName", "displayName", "gameName"):
+            add(source.get(field_name))
+        gname = str(source.get("riotIdGameName") or source.get("gameName") or "").strip()
+        tag = str(source.get("riotIdTagLine") or source.get("tagLine") or "").strip()
+        if gname and tag:
+            add(f"{gname}#{tag}")
+
+    if isinstance(extra_hints, str):
+        add(extra_hints)
+    else:
+        for hint in extra_hints:
+            add(hint)
+
+    return full_keys, base_keys
+
+
+def _extract_raw_champion_candidates(raw_name: str) -> tuple[str, ...]:
+    """Extract clean champion alias candidates from all Riot ``rawChampionName`` formats.
+
+    Handles both legacy ``game_character_displayname_Ahri`` and reworked/modern
+    ``Character_Aatrox_Name`` / ``game_character_skin_displayname_Aatrox_1`` keys
+    without ever returning reserved tokens like ``Name`` or ``Skin``.
+    """
+
+    text = str(raw_name or "").strip()
+    if not text:
+        return ()
+
+    candidates: list[str] = []
+
+    def push(token: str) -> None:
+        cleaned = token.strip()
+        if not cleaned:
+            return
+        low = cleaned.casefold()
+        if low in _RAW_RESERVED_TOKENS or cleaned.isdigit():
+            return
+        if cleaned not in candidates:
+            candidates.append(cleaned)
+
+    for pattern in _RAW_PATTERNS:
+        match = pattern.match(text)
+        if match:
+            push(match.group(1))
+
+    parts = [tok for tok in re.split(r"[_\s/\\-]+", text) if tok]
+    filtered = [tok for tok in parts if tok.casefold() not in _RAW_RESERVED_TOKENS and not tok.isdigit()]
+    for tok in filtered:
+        push(tok)
+    if len(filtered) >= 2:
+        push("".join(filtered))
+    return tuple(candidates)
 
 
 def _extract_raw_champion_key(raw_name: str) -> str:
-    text = str(raw_name or "").strip()
-    if not text:
-        return ""
-    if "_" in text:
-        return text.rsplit("_", 1)[-1].strip()
-    return text
+    candidates = _extract_raw_champion_candidates(raw_name)
+    return candidates[0] if candidates else ""
 
 
 def _parse_spell_name(spell: Any) -> str:
@@ -167,28 +278,87 @@ def _resolve_champion(
     raw_champion_name: str,
     champion_lookup: Callable[[str], tuple[int, str] | None] | None,
 ) -> tuple[int, str]:
+    raw_candidates = _extract_raw_champion_candidates(raw_champion_name)
     if champion_lookup is None:
-        return 0, champion_name or _extract_raw_champion_key(raw_champion_name)
-    raw_key = _extract_raw_champion_key(raw_champion_name)
-    for candidate in (raw_key, champion_name):
-        if not candidate:
+        return 0, champion_name or (raw_candidates[0] if raw_candidates else "")
+
+    candidates: list[str] = list(raw_candidates)
+    disp = str(champion_name or "").strip()
+    if disp:
+        if disp not in candidates:
+            candidates.append(disp)
+        for token in re.split(r"[\s·•・/]+", disp):
+            tok = token.strip()
+            if tok and tok not in candidates:
+                candidates.append(tok)
+
+    for candidate in candidates:
+        if not candidate or candidate.casefold() in _RAW_RESERVED_TOKENS:
             continue
         found = champion_lookup(candidate)
         if found is not None and found[0] > 0:
-            return found[0], found[1] or champion_name or raw_key
-    return 0, champion_name or raw_key
+            return found[0], found[1] or disp or candidate
+    return 0, disp or (raw_candidates[0] if raw_candidates else "")
 
 
-def _matches_self(player: dict[str, Any], active_keys: set[str]) -> bool:
-    if not active_keys:
-        return False
-    player_keys = {
-        _normalize_identity(player.get("riotId")),
-        _normalize_identity(player.get("summonerName")),
-        _normalize_identity(player.get("riotIdGameName")),
-    }
-    player_keys.discard("")
-    return bool(player_keys & active_keys)
+def _locate_self_index(
+    raw_rows: list[dict[str, Any]],
+    parsed_players: list[PlayerSnapshot],
+    *,
+    active_player: dict[str, Any],
+    summoner_hint: str | Iterable[str],
+    my_champion_id_hint: int,
+) -> int | None:
+    """Four-tier deterministic self-player matching inside ``allPlayers``."""
+
+    active_full, active_base = _collect_identity_keys(active_player)
+    hint_full, hint_base = _collect_identity_keys(extra_hints=summoner_hint)
+
+    player_keys = [_collect_identity_keys(row) for row in raw_rows]
+
+    # Tier 1: exact Riot ID / full summoner match against activePlayer
+    if active_full:
+        for idx, (p_full, _p_base) in enumerate(player_keys):
+            if p_full & active_full:
+                return idx
+
+    # Tier 2: base-name match (ignoring #tagLine differences) against activePlayer
+    if active_base:
+        matches = [idx for idx, (_p_full, p_base) in enumerate(player_keys) if p_base & active_base]
+        if len(matches) == 1:
+            return matches[0]
+        if matches and my_champion_id_hint > 0:
+            for idx in matches:
+                if parsed_players[idx].champion_id == my_champion_id_hint:
+                    return idx
+        if matches:
+            return matches[0]
+
+    # Tier 3: LCU current_summoner hints (full match first, then base name)
+    if hint_full:
+        for idx, (p_full, _p_base) in enumerate(player_keys):
+            if p_full & hint_full:
+                return idx
+    if hint_base:
+        matches = [idx for idx, (_p_full, p_base) in enumerate(player_keys) if p_base & hint_base]
+        if len(matches) == 1:
+            return matches[0]
+        if matches and my_champion_id_hint > 0:
+            for idx in matches:
+                if parsed_players[idx].champion_id == my_champion_id_hint:
+                    return idx
+        if matches:
+            return matches[0]
+
+    # Tier 4: LCU champ-select my_champion_id fallback when unique in allPlayers
+    if my_champion_id_hint > 0:
+        champ_matches = [
+            idx for idx, player in enumerate(parsed_players) if player.champion_id == my_champion_id_hint
+        ]
+        if len(champ_matches) == 1:
+            return champ_matches[0]
+
+    return None
 
 
 def parse_playerlist(
@@ -196,7 +366,8 @@ def parse_playerlist(
     *,
     active_player: dict[str, Any] | None = None,
     game_data: dict[str, Any] | None = None,
-    summoner_hint: str = "",
+    summoner_hint: str | Iterable[str] = "",
+    my_champion_id_hint: int = 0,
     champion_lookup: Callable[[str], tuple[int, str] | None] | None = None,
     item_lookup: Callable[[str], ItemRef | None] | None = None,
     now: float | None = None,
@@ -214,16 +385,9 @@ def parse_playerlist(
 
     active = active_player if isinstance(active_player, dict) else {}
     gdata = game_data if isinstance(game_data, dict) else {}
-    active_keys = {
-        _normalize_identity(active.get("riotId")),
-        _normalize_identity(active.get("summonerName")),
-        _normalize_identity(active.get("riotIdGameName")),
-        _normalize_identity(summoner_hint),
-    }
-    active_keys.discard("")
 
+    raw_rows: list[dict[str, Any]] = []
     players: list[PlayerSnapshot] = []
-    self_team = ""
     for row in raw_players:
         if not isinstance(row, dict):
             continue
@@ -232,9 +396,7 @@ def parse_playerlist(
         cid, resolved_name = _resolve_champion(disp_champ, raw_champ, champion_lookup)
         scores = row.get("scores") if isinstance(row.get("scores"), dict) else {}
         team = str(row.get("team") or "").upper()
-        is_self = _matches_self(row, active_keys)
-        if is_self and team:
-            self_team = team
+        raw_rows.append(row)
         players.append(
             PlayerSnapshot(
                 champion_id=cid,
@@ -252,7 +414,7 @@ def parse_playerlist(
                 respawn_timer=max(0.0, _safe_float(row.get("respawnTimer"), 0.0)),
                 summoner_spells=_parse_spells(row.get("summonerSpells")),
                 items=_parse_items(row.get("items"), item_lookup=item_lookup),
-                is_self=is_self,
+                is_self=False,
                 is_enemy=False,
             )
         )
@@ -265,13 +427,20 @@ def parse_playerlist(
             updated_at=timestamp,
         )
 
-    if not self_team:
-        self_team = players[0].team or "ORDER"
+    self_index = _locate_self_index(
+        raw_rows,
+        players,
+        active_player=active,
+        summoner_hint=summoner_hint,
+        my_champion_id_hint=my_champion_id_hint,
+    )
+    self_team = players[self_index].team if self_index is not None else (players[0].team or "ORDER")
 
     allies: list[PlayerSnapshot] = []
     enemies: list[PlayerSnapshot] = []
     self_player: PlayerSnapshot | None = None
-    for player in players:
+    for idx, player in enumerate(players):
+        is_self = self_index is not None and idx == self_index
         is_enemy = bool(player.team and player.team != self_team)
         updated = PlayerSnapshot(
             champion_id=player.champion_id,
@@ -289,10 +458,10 @@ def parse_playerlist(
             respawn_timer=player.respawn_timer,
             summoner_spells=player.summoner_spells,
             items=player.items,
-            is_self=player.is_self,
+            is_self=is_self,
             is_enemy=is_enemy,
         )
-        if updated.is_self:
+        if is_self:
             self_player = updated
         if is_enemy:
             enemies.append(updated)
@@ -321,7 +490,8 @@ def parse_playerlist(
 def parse_live_game(
     payload: Any,
     *,
-    summoner_hint: str = "",
+    summoner_hint: str | Iterable[str] = "",
+    my_champion_id_hint: int = 0,
     champion_lookup: Callable[[str], tuple[int, str] | None] | None = None,
     item_lookup: Callable[[str], ItemRef | None] | None = None,
     now: float | None = None,
@@ -335,6 +505,7 @@ def parse_live_game(
         active_player=payload.get("activePlayer") if isinstance(payload.get("activePlayer"), dict) else None,
         game_data=payload.get("gameData") if isinstance(payload.get("gameData"), dict) else None,
         summoner_hint=summoner_hint,
+        my_champion_id_hint=my_champion_id_hint,
         champion_lookup=champion_lookup,
         item_lookup=item_lookup,
         now=now,
@@ -458,7 +629,8 @@ class LiveClientReader:
     def fetch(
         self,
         *,
-        summoner_hint: str = "",
+        summoner_hint: str | Iterable[str] = "",
+        my_champion_id_hint: int = 0,
         champion_lookup: Callable[[str], tuple[int, str] | None] | None = None,
         item_lookup: Callable[[str], ItemRef | None] | None = None,
         force: bool = False,
@@ -477,6 +649,7 @@ class LiveClientReader:
 
             snapshot = self._fetch_uncached(
                 summoner_hint=summoner_hint,
+                my_champion_id_hint=my_champion_id_hint,
                 champion_lookup=champion_lookup,
                 item_lookup=item_lookup,
             )
@@ -486,7 +659,8 @@ class LiveClientReader:
     def _fetch_uncached(
         self,
         *,
-        summoner_hint: str,
+        summoner_hint: str | Iterable[str],
+        my_champion_id_hint: int,
         champion_lookup: Callable[[str], tuple[int, str] | None] | None,
         item_lookup: Callable[[str], ItemRef | None] | None,
     ) -> LiveGameSnapshot:
@@ -501,6 +675,7 @@ class LiveClientReader:
                 snapshot = parse_live_game(
                     payload,
                     summoner_hint=summoner_hint,
+                    my_champion_id_hint=my_champion_id_hint,
                     champion_lookup=champion_lookup,
                     item_lookup=item_lookup,
                     now=now,
@@ -530,6 +705,7 @@ class LiveClientReader:
                 return parse_playerlist(
                     payload,
                     summoner_hint=summoner_hint,
+                    my_champion_id_hint=my_champion_id_hint,
                     champion_lookup=champion_lookup,
                     item_lookup=item_lookup,
                     now=now,

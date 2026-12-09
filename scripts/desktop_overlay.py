@@ -1321,10 +1321,14 @@ class FloatingOverlay(QWidget):
         active = self._active()
         rec = (self.live_data or {}).get("recommendation")
         if rec and (
-            not active
-            or int(rec.get("champion_id") or 0) == int((active.get("champion") or {}).get("id") or 0)
+            not self.preview
+            or int(rec.get("champion_id") or 0) == int((self.preview.get("champion") or {}).get("id") or 0)
         ):
             self._live_build_card(rec)
+        elif ((self.live_data or {}).get("live") or {}).get("in_game") and not self.preview:
+            self.content_layout.addWidget(
+                _label("已进入对局，正在定位己方英雄以生成实时出装…", "Muted", wrap=True)
+            )
         if not active:
             if not rec:
                 self.content_layout.addWidget(_label("先选择英雄，再查看出装。", "Muted", wrap=True))
@@ -1388,6 +1392,19 @@ class FloatingOverlay(QWidget):
             layout.addWidget(_label(rec["route_reason"], "Muted", wrap=True))
 
         ctx = rec.get("context") or {}
+        if ctx.get("threat_pattern_label"):
+            p_color = (
+                COLORS["red"]
+                if ctx.get("threat_pattern") == "multi_carry"
+                else (COLORS["gold2"] if ctx.get("threat_pattern") == "single_carry" else COLORS["green"])
+            )
+            strat_text = f"策略：{ctx['threat_pattern_label']}"
+            if ctx.get("strategy_advice"):
+                strat_text += f" — {ctx['strategy_advice']}"
+            strat_lbl = _label(strat_text, "Muted", wrap=True)
+            strat_lbl.setStyleSheet(f"font-size: 10px; color: {p_color};")
+            layout.addWidget(strat_lbl)
+
         badges = ctx.get("threat_badges") or []
         if badges:
             brow = QHBoxLayout()

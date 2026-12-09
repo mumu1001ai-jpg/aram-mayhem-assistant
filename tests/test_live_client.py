@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
 import requests
 
 from src.data.matcher import StatsMatcher
@@ -10,10 +13,13 @@ from src.data.store import StatsRepository
 from src.lcu.listener import parse_champ_select
 from src.lcu.live_client import (
     LiveClientReader,
+    _extract_raw_champion_candidates,
     champ_select_live_snapshot,
     parse_live_game,
     parse_playerlist,
 )
+
+SEED_PATH = Path(__file__).resolve().parents[1] / "data" / "seed_16.23.json"
 
 
 def _sample_allgamedata() -> dict:
@@ -260,3 +266,114 @@ def test_champ_select_revealed_enemies_are_preserved() -> None:
     live = champ_select_live_snapshot(state)
     assert len(live.enemy_team.players) == 2
     assert live.enemy_team.hidden_count == 3
+
+
+def test_aatrox_character_name_format_never_misresolves_to_nami(tmp_path: Path) -> None:
+    """Regression: Character_Aatrox_Name must resolve to Aatrox (266), never Nami (267)."""
+    if not SEED_PATH.exists():
+        pytest.skip("bundled seed_16.23.json not available")
+    repo = StatsRepository(tmp_path / "seed.sqlite3")
+    try:
+        repo.import_json_file(SEED_PATH)
+        matcher = StatsMatcher(repo)
+
+        def exact_lookup(name: str):
+            champ = matcher.champion_matcher.by_exact(name)
+            return (champ.id, champ.name) if champ else None
+
+        # Reserved tokens like "Name" / "Skin" must never be emitted or matched.
+        assert _extract_raw_champion_candidates("Character_Aatrox_Name") == ("Aatrox",)
+        assert _extract_raw_champion_candidates("game_character_skin_displayname_Aatrox_3") == ("Aatrox",)
+        assert matcher.champion_matcher.by_exact("Name") is None
+        assert matcher.champion_matcher.by_exact("Skin") is None
+
+        # Verify ALL 173 champions across every Riot rawChampionName & localized format.
+        for champ in repo.champions():
+            for raw_fmt, disp in (
+                (f"game_character_displayname_{champ.alias}", champ.name),
+                (f"Character_{champ.alias}_Name", champ.title or champ.name),
+                (f"game_character_skin_displayname_{champ.alias}_2", f"{champ.title} {champ.name}"),
+                ("", f"{champ.title} {champ.name}"),
+            ):
+                snap = parse_playerlist(
+                    [
+                        {
+                            "championName": disp,
+                            "rawChampionName": raw_fmt,
+                            "riotId": "Test#1",
+                            "team": "ORDER",
+                            "level": 6,
+                            "scores": {},
+                            "items": [],
+                        }
+                    ],
+                    summoner_hint="Test#1",
+                    champion_lookup=exact_lookup,
+                )
+                assert snap.self_player is not None
+                assert snap.self_player.champion_id == champ.id, (
+                    f"Mismatch for {champ.alias}/{champ.name} with raw={raw_fmt!r}, disp={disp!r}: "
+                    f"got {snap.self_player.champion_id} ({snap.self_player.champion_name})"
+                )
+    finally:
+        repo.close()
+
+
+def test_self_identification_handles_tag_mismatch_red_side_and_champion_fallback(
+    matcher: StatsMatcher,
+) -> None:
+    def exact_lookup(name: str):
+        champ = matcher.champion_matcher.by_exact(name)
+        return (champ.id, champ.name) if champ else None
+
+    # 1) activePlayer has #tag while allPlayers only has base summonerName, and self is on CHAOS (red side).
+    payload = {
+        "activePlayer": {
+            "riotId": "国服玩家 #88888",
+            "summonerName": "国服玩家#88888",
+            "currentGold": 1500.0,
+        },
+        "gameData": {"gameMode": "KIWI", "gameTime": 240.0, "mapNumber": 12},
+        "allPlayers": [
+            {
+                "championName": "安妮",
+                "rawChampionName": "game_character_displayname_Annie",
+                "summonerName": "对面中单",
+                "team": "ORDER",
+                "level": 8,
+                "scores": {"kills": 2, "deaths": 1, "assists": 3},
+                "items": [],
+            },
+            {
+                "championName": "亚索",
+                "rawChampionName": "Character_Yasuo_Name",
+                "summonerName": "国服玩家",
+                "team": "CHAOS",
+                "level": 8,
+                "scores": {"kills": 4, "deaths": 2, "assists": 5},
+                "items": [{"itemID": 3031, "displayName": "无尽之刃", "price": 3500, "slot": 0}],
+            },
+        ],
+    }
+    snap = parse_live_game(payload, champion_lookup=exact_lookup)
+    assert snap.self_player is not None
+    assert snap.self_player.champion_id == 157
+    assert snap.my_team.team_id == "CHAOS"
+    assert snap.enemy_team.team_id == "ORDER"
+    assert snap.enemy_team.players[0].champion_id == 1
+
+    # 2) Complete name mismatch falls back cleanly to LCU my_champion_id_hint.
+    payload_no_name = {
+        "activePlayer": {"currentGold": 900.0},
+        "gameData": {"gameMode": "KIWI", "gameTime": 180.0, "mapNumber": 12},
+        "allPlayers": payload["allPlayers"],
+    }
+    snap_fallback = parse_live_game(
+        payload_no_name,
+        my_champion_id_hint=157,
+        champion_lookup=exact_lookup,
+    )
+    assert snap_fallback.self_player is not None
+    assert snap_fallback.self_player.champion_id == 157
+    assert snap_fallback.my_team.team_id == "CHAOS"
+

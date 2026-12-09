@@ -359,6 +359,10 @@ class PlayerThreat:
 @dataclass(frozen=True)
 class MatchupContext:
     stage: str = "none"  # champ_select | in_game | champion_only
+    threat_pattern: str = "normal"  # normal | single_carry | multi_carry
+    threat_pattern_label: str = "常规对局 · 优先核心装"
+    strategy_advice: str = ""
+    carry_threats: tuple[str, ...] = ()
     enemy_known_count: int = 0
     enemy_hidden_count: int = 0
     enemy_ad_share: float = 0.5

@@ -74,8 +74,9 @@ from src.lcu.live_client import LiveClientReader, champ_select_live_snapshot
 
 log = logging.getLogger("aram-dsh-service")
 
-VERSION = "0.7.0"
-IN_GAME_PHASES = {"InProgress", "Reconnect"}
+VERSION = "0.7.1"
+IN_GAME_PHASES = {"GameStart", "InProgress", "Reconnect"}
+_IDLE_PHASES = {"None", "Lobby", "Matchmaking", "EndOfGame", "WaitingForStats"}
 
 
 class ServiceError(RuntimeError):
@@ -345,6 +346,10 @@ def _build_recommendation_json(rec: BuildRecommendation | None) -> dict[str, Any
         "note": rec.note,
         "context": {
             "stage": ctx.stage,
+            "threat_pattern": ctx.threat_pattern,
+            "threat_pattern_label": ctx.threat_pattern_label,
+            "strategy_advice": ctx.strategy_advice,
+            "carry_threats": list(ctx.carry_threats),
             "enemy_known_count": ctx.enemy_known_count,
             "enemy_hidden_count": ctx.enemy_hidden_count,
             "enemy_ad_share": ctx.enemy_ad_share,
@@ -420,6 +425,7 @@ class AramService:
         self._client: LCUClient | None = None
         self._client_key: tuple[int, str] | None = None
         self._summoner_name = ""
+        self._summoner_hints: tuple[str, ...] = ()
         self._state = None
         self._queue = QueueInfo()
         self._live_champion = 0
@@ -541,9 +547,9 @@ class AramService:
                 pass
 
     def _champion_lookup_tuple(self, name: str) -> tuple[int, str] | None:
-        champion = self.matcher.champion_matcher.by_name(name)
-        if champion is None and "_" in name:
-            champion = self.matcher.champion_matcher.by_name(name.rsplit("_", 1)[-1])
+        """Exact-only champion lookup for structured Live Client Data payloads."""
+
+        champion = self.matcher.champion_matcher.by_exact(name)
         if champion is None:
             return None
         return champion.id, champion.name
@@ -560,6 +566,11 @@ class AramService:
             return None
         return item
 
+    def _summoner_identity_hints(self) -> tuple[str, ...]:
+        if self._summoner_hints:
+            return self._summoner_hints
+        return (self._summoner_name,) if self._summoner_name else ()
+
     def _live_champion_id(self) -> int:
         """Resolve the current champion from the in-game Live Client Data API."""
 
@@ -567,8 +578,10 @@ class AramService:
         if now - self._live_champion_at < 2.0:
             return self._live_champion
         self._live_champion_at = now
+        state = self._state
         snap = self.live_reader.fetch(
-            summoner_hint=self._summoner_name,
+            summoner_hint=self._summoner_identity_hints(),
+            my_champion_id_hint=state.my_champion_id if state else 0,
             champion_lookup=self._champion_lookup_tuple,
             item_lookup=self._item_lookup,
         )
@@ -591,11 +604,12 @@ class AramService:
                 summoner_name=self._summoner_name,
             )
 
-        # In-game (or when LCU is disconnected and game may already be running):
+        # In-game (including GameStart loading transition) or when LCU is disconnected:
         # query local Live Client Data (throttled to <= 1 req/s).
         if lcu.get("in_game") or not lcu.get("connected"):
             live_snap = self.live_reader.fetch(
-                summoner_hint=self._summoner_name,
+                summoner_hint=self._summoner_identity_hints(),
+                my_champion_id_hint=state.my_champion_id if state else 0,
                 champion_lookup=self._champion_lookup_tuple,
                 item_lookup=self._item_lookup,
                 force=force,
@@ -605,6 +619,14 @@ class AramService:
                     self._live_champion = live_snap.self_player.champion_id
                     self._live_champion_at = time.monotonic()
                 return live_snap
+            # During GameStart loading before port 2999 comes up, keep champ-select
+            # team info visible instead of flashing an empty state.
+            if phase == "GameStart" and state is not None:
+                return champ_select_live_snapshot(
+                    state,
+                    champion_by_id=self._champion_by_id_tuple,
+                    summoner_name=self._summoner_name,
+                )
             return live_snap
 
         return LiveGameSnapshot(
@@ -767,14 +789,24 @@ class AramService:
                 self._client = LCUClient(credentials, timeout=3.0)
                 self._client_key = key
                 self._summoner_name = ""
+                self._summoner_hints = ()
                 try:
                     summoner = self._client.current_summoner() or {}
-                    self._summoner_name = str(
-                        summoner.get("displayName")
-                        or summoner.get("gameName")
-                        or summoner.get("summonerName")
-                        or ""
-                    )
+                    display_name = str(summoner.get("displayName") or "").strip()
+                    game_name = str(summoner.get("gameName") or "").strip()
+                    tag_line = str(summoner.get("tagLine") or "").strip()
+                    raw_summoner = str(summoner.get("summonerName") or "").strip()
+                    self._summoner_name = display_name or game_name or raw_summoner
+                    hints: list[str] = []
+                    for candidate in (
+                        f"{game_name}#{tag_line}" if game_name and tag_line else "",
+                        display_name,
+                        game_name,
+                        raw_summoner,
+                    ):
+                        if candidate and candidate not in hints:
+                            hints.append(candidate)
+                    self._summoner_hints = tuple(hints)
                 except LCUError:
                     pass
             assert self._client is not None
@@ -789,6 +821,9 @@ class AramService:
                 if phase == "ChampSelect":
                     select = self._client.champ_select_session()
                     self._state = parse_champ_select(select, phase=phase, queue=queue)
+                elif phase in _IDLE_PHASES:
+                    self._state = None
+                    self._live_champion = 0
                 elif self._state is None and self._queue.queue_id:
                     self._state = parse_champ_select(None, phase=phase, queue=queue)
                 return {
@@ -904,12 +939,15 @@ try {
     def snapshot(self) -> dict[str, Any]:
         lcu = self._lcu_snapshot()
         state = self._state
-        live_id = self._live_champion_id() if lcu.get("in_game") else 0
-        my_id = (state.my_champion_id if state else 0) or live_id
+        in_game = bool(lcu.get("in_game"))
+        live_id = self._live_champion_id() if (in_game or not lcu.get("connected")) else 0
+        if in_game or (live_id and not (state and state.my_champion_id)):
+            my_id = live_id or (state.my_champion_id if state else 0)
+        else:
+            my_id = (state.my_champion_id if state else 0) or live_id
         my_summary = self._summary(my_id, 5) if my_id else None
-        if state and state.my_champion_id == 0 and live_id:
-            # Keep the UI's champ-select state useful when the service starts
-            # after champ select has already ended.
+        if live_id and (state is None or state.my_champion_id != live_id):
+            # Prefer real in-game champion over stale champ-select state.
             lcu["champ_select"] = {**(_state_json(state) or {}), "my_champion_id": live_id}
         bench = []
         if state:

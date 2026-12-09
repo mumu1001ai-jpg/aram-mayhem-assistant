@@ -15,6 +15,7 @@ import threading
 import unicodedata
 from collections.abc import Iterable, Sequence
 from functools import lru_cache
+from typing import ClassVar
 
 try:
     from pypinyin import lazy_pinyin
@@ -327,10 +328,39 @@ class NameMatcher:
 
 
 class ChampionMatcher:
+    # Riot internal/display alias variants observed in Live Client Data / LCU.
+    _ALIAS_EQUIVALENTS: ClassVar[dict[str, str]] = {
+        "wukong": "monkeyking",
+        "monkeyking": "monkeyking",
+        "fiddlesticks": "fiddlesticks",
+        "nunuwillump": "nunu",
+        "nunuandwillump": "nunu",
+        "renataglasc": "renata",
+        "mundo": "drmundo",
+        "drmundo": "drmundo",
+        "jarvan4": "jarvaniv",
+        "jarvaniv": "jarvaniv",
+    }
+
     def __init__(self, champions: Iterable[Champion], *, threshold: float = 0.7) -> None:
-        self._by_id = {champion.id: champion for champion in champions}
+        champ_list = list(champions)
+        self._by_id = {champion.id: champion for champion in champ_list}
+        self._exact_index: dict[str, Champion] = {}
+        for champion in champ_list:
+            keys = [champion.alias, champion.name, champion.title]
+            if champion.title and champion.name:
+                keys.append(f"{champion.title}{champion.name}")
+                keys.append(f"{champion.name}{champion.title}")
+            for raw_key in keys:
+                norm = normalize_text(raw_key)
+                if norm and norm not in self._exact_index:
+                    self._exact_index[norm] = champion
+        for variant, canonical in self._ALIAS_EQUIVALENTS.items():
+            target = self._exact_index.get(canonical)
+            if target is not None and variant not in self._exact_index:
+                self._exact_index[variant] = target
         self._matcher = NameMatcher(
-            ((c.id, c.name, (c.alias, c.title)) for c in champions if c.name or c.alias),
+            ((c.id, c.name, (c.alias, c.title)) for c in champ_list if c.name or c.alias),
             threshold=threshold,
         )
 
@@ -340,11 +370,35 @@ class ChampionMatcher:
         except (TypeError, ValueError):
             return None
 
+    def by_exact(self, name: str) -> Champion | None:
+        """Deterministic exact lookup by normalized alias, Chinese name or title.
+
+        Intended for structured API payloads (Live Client Data / LCU) where
+        fuzzy matching could mis-map generic tokens such as ``Name`` -> ``Nami``.
+        """
+
+        norm = normalize_text(name)
+        if not norm:
+            return None
+        direct = self._exact_index.get(norm)
+        if direct is not None:
+            return direct
+        mapped = self._ALIAS_EQUIVALENTS.get(norm)
+        if mapped:
+            return self._exact_index.get(mapped)
+        return None
+
     def by_name(self, name: str) -> Champion | None:
+        exact = self.by_exact(name)
+        if exact is not None:
+            return exact
         found = self._matcher.match(name)
         return self._by_id.get(found[0]) if found else None
 
     def match(self, name: str) -> tuple[Champion, float] | None:
+        exact = self.by_exact(name)
+        if exact is not None:
+            return (exact, 1.0)
         found = self._matcher.match(name)
         if not found:
             return None

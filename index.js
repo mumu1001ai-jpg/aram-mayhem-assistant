@@ -124,6 +124,9 @@ function fmtLiveRecommendation(rec) {
     `${rec.champion_name} · 对局出装建议（${rec.recommended_route_label || rec.detected_style_label || '常规'}）`,
   ]
   if (rec.route_reason) lines.push(`路线：${rec.route_reason}`)
+  if (rec.context?.threat_pattern_label) {
+    lines.push(`策略：${rec.context.threat_pattern_label}${rec.context.strategy_advice ? ` — ${rec.context.strategy_advice}` : ''}`)
+  }
   if (rec.context?.threat_badges?.length) {
     lines.push(`局势：${rec.context.threat_badges.join(' · ')}`)
   }
