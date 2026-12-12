@@ -1,6 +1,6 @@
 [project]
 name = "aram-mayhem-assistant"
-version = "0.7.1"
+version = "0.7.2"
 description = "英雄联盟海克斯大乱斗实时助手（LCU + 屏幕 OCR）"
 requires-python = ">=3.11"
 license = { text = "MIT" }

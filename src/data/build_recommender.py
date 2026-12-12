@@ -2,12 +2,22 @@
 
 Pure, stateless domain logic (no HTTP, LCU, filesystem or Qt dependencies).
 Core tactical philosophy:
-  1. Core items come FIRST by default (do not delay 1st/2nd core items unnecessarily).
-  2. Single enemy carry -> prioritize diving/focus-killing that carry with core
-     output items rather than prematurely pivoting into defensive counter items.
-  3. Dual/multi enemy carries or stacked counter systems (>=2 real threats that
-     cannot be solved by killing one target) -> elevate counter items & quick
-     counter components ahead of lower-priority items.
+  1. Holistic Role x Style inference: determine dynamic combat role (法师 / 射手 /
+     刺客 / 战士 / 坦克 / 软辅) and build style jointly from champion kit, early
+     800G+ components/complete items, live stats, augments, and ally frontline.
+  2. Role-differentiated priorities:
+     - Mage / Marksman / Assassin: output & dive/kill threshold first, plus one
+       targeted survival item (Zhonya/Banshee, Shieldbow/BT/Maw, Edge of Night/DD).
+     - Fighter / AP Bruiser: vamp/sustained DPS when team has frontline, or
+       semi-tank mitigation + Spirit Visage sustain when solo frontline; NO QSS.
+     - Tank: targeted damage mitigation + ARAM sustain (Unending Despair,
+       Warmog's with HP-threshold pacing, Spirit Visage, Fimbulwinter); NO QSS.
+  3. Accurate CC taxonomy: separate Airborne/Knockup (immune to QSS & Tenacity),
+     Tenacity-reducible hard CC, and true Suppression (Malzahar/Warwick/Skarner;
+     never Mordekaiser); respect Summoner Cleanse (净化).
+  4. Last-Death damage recap integration: combine adaptive left-screen OCR shares
+     with 2999 ChampionKill killer/assister attribution to highlight dominant
+     fatal damage and recommend concrete counter items.
 """
 
 from __future__ import annotations
@@ -19,6 +29,7 @@ from .item_catalog import (
     AP_STYLES,
     BOOT_ITEM_IDS,
     ITEM_RULES,
+    ROLE_LABELS,
     STYLE_DAMAGE_FAMILY,
     STYLE_LABELS,
     ChampionProfile,
@@ -34,6 +45,7 @@ from .models import (
     BuildRecommendation,
     Champion,
     ChampionBuild,
+    DeathDamageProfile,
     ItemRef,
     ItemSnapshot,
     LiveGameSnapshot,
@@ -55,20 +67,41 @@ _TEAM_AURA_LABELS = {
     "zeke": "基克的聚合",
 }
 
-_SUPPRESSION_OR_PICK_ALIASES = {
-    "malzahar",
-    "skarner",
-    "mordekaiser",
-    "warwick",
-    "lissandra",
-    "nautilus",
-    "leona",
-    "amumu",
-    "morgana",
-    "sejuani",
-    "twistedfate",
-    "vi",
-}
+# Only true QSS-cleansable suppressions (Mordekaiser R is NOT cleansable by QSS).
+_SUPPRESSION_ALIASES = frozenset({"malzahar", "warwick", "skarner"})
+
+# Non-knockup hard pick CCs (Stun / Root / Charm / Fear / Taunt / Sleep) that
+# CAN be cleansed by QSS or Summoner Cleanse and shortened by Tenacity.
+_CLEANSABLE_PICK_CC_ALIASES = frozenset(
+    {
+        "lissandra",
+        "leona",
+        "amumu",
+        "morgana",
+        "sejuani",
+        "twistedfate",
+        "veigar",
+        "ashe",
+        "zoe",
+        "lux",
+        "annie",
+        "syndra",
+        "neeko",
+        "ahri",
+        "fiddlesticks",
+        "rammus",
+        "shen",
+        "pantheon",
+        "elise",
+        "ryze",
+        "renata",
+        "seraphine",
+        "sona",
+        "taric",
+        "tahmkench",
+        "kennen",
+    }
+)
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -91,6 +124,22 @@ def _item_exclusive_groups(item_id: str, item_ref: ItemRef | None = None) -> set
     return groups
 
 
+def _has_cleanse_spell(spells: tuple[str, ...]) -> bool:
+    for spell in spells:
+        low = str(spell or "").strip().casefold()
+        if "净化" in low or "cleanse" in low or "summonerboost" in low:
+            return True
+    return False
+
+
+def _has_ignite_spell(spells: tuple[str, ...]) -> bool:
+    for spell in spells:
+        low = str(spell or "").strip().casefold()
+        if "点燃" in low or "引燃" in low or "ignite" in low or "summonerdot" in low:
+            return True
+    return False
+
+
 @dataclass
 class _InferredPlayer:
     player: PlayerSnapshot
@@ -100,16 +149,22 @@ class _InferredPlayer:
     detected_style: str
     ad_ratio: float
     ap_ratio: float
+    true_dmg_score: float
     tankiness: float
     heal_score: float
     shield_score: float
     crit_score: float
     as_score: float
     cc_score: float
+    knockup_ratio: float
+    tenacity_cc_score: float
+    knockup_cc_score: float
+    has_suppression: bool
     burst_score: float
     poke_score: float
     frontline: bool
     has_anti_heal: bool
+    has_vamp_item: bool
     has_armor_stack: bool
     has_mr_stack: bool
     team_auras: tuple[str, ...]
@@ -168,6 +223,7 @@ def _infer_player(
     ad_gold = 0.0
     ap_gold = 0.0
     tank_gold = 0.0
+    leth_gold = 0.0
     nonboot_gold = 0
     complete_count = 0
     armor_item_gold = 0
@@ -176,7 +232,9 @@ def _infer_player(
     as_gold = 0.0
     heal_item_bonus = 0.0
     shield_item_bonus = 0.0
+    true_item_bonus = 0.0
     has_anti_heal = False
+    has_vamp_item = False
     team_auras: list[str] = []
     signature_ap_item = ""
     signature_ad_item = ""
@@ -195,6 +253,10 @@ def _infer_player(
 
         if "anti_heal" in rtags:
             has_anti_heal = True
+        if "lifesteal_vamp" in rtags or "LifeSteal" in itypes or "SpellVamp" in itypes:
+            has_vamp_item = True
+        if snap_item.id == "4633":
+            true_item_bonus += 0.15
         if rule.team_aura and rule.team_aura not in team_auras:
             team_auras.append(rule.team_aura)
 
@@ -222,9 +284,9 @@ def _infer_player(
             ap_gold += price * vote_scale
             if not boot and not signature_ap_item:
                 signature_ap_item = ref.name or snap_item.name
-            if "burn_dot" in rtags or "Health" in itypes:
+            if "burn_dot" in rtags or ("Health" in itypes and "Armor" not in itypes and "SpellBlock" not in itypes):
                 style_votes["ap_dps"] += weight * vote_scale
-                style_votes["ap_burst"] += weight * 0.45 * vote_scale
+                style_votes["ap_burst"] += weight * 0.55 * vote_scale
             else:
                 style_votes["ap_burst"] += weight * vote_scale
                 style_votes["ap_dps"] += weight * 0.4 * vote_scale
@@ -233,13 +295,14 @@ def _infer_player(
             if not boot and not signature_ad_item:
                 signature_ad_item = ref.name or snap_item.name
             style_votes["ad_crit"] += weight * vote_scale
-        if "style_ad_onhit" in rtags:
+        if "style_ad_onhit" in rtags or ("AttackSpeed" in itypes and "CriticalStrike" not in itypes and not boot):
             ad_gold += price * 0.85 * vote_scale
             if not boot and not signature_ad_item:
                 signature_ad_item = ref.name or snap_item.name
             style_votes["ad_onhit"] += weight * vote_scale
-        if "style_ad_lethality" in rtags:
+        if "style_ad_lethality" in rtags or ("ArmorPenetration" in itypes and "Health" not in itypes and "CriticalStrike" not in itypes):
             ad_gold += price * vote_scale
+            leth_gold += price * vote_scale
             if not boot and not signature_ad_item:
                 signature_ad_item = ref.name or snap_item.name
             style_votes["ad_lethality"] += weight * vote_scale
@@ -249,7 +312,7 @@ def _infer_player(
             if not boot and not signature_ad_item:
                 signature_ad_item = ref.name or snap_item.name
             style_votes["ad_bruiser"] += weight * vote_scale
-        if "style_tank" in rtags:
+        if "style_tank" in rtags or (not boot and "Health" in itypes and ("Armor" in itypes or "SpellBlock" in itypes) and "Damage" not in itypes and "SpellDamage" not in itypes):
             tank_gold += price * vote_scale
             if not boot and not signature_tank_item:
                 signature_tank_item = ref.name or snap_item.name
@@ -263,32 +326,39 @@ def _infer_player(
             and "style_ad_onhit" not in rtags
             and "style_ad_lethality" not in rtags
             and "style_ad_bruiser" not in rtags
+            and "CriticalStrike" not in itypes
+            and "ArmorPenetration" not in itypes
         ):
             ad_gold += price * 0.75 * vote_scale
             style_votes["ad_bruiser"] += weight * 0.45 * vote_scale
 
     if active_stats is not None:
-        if active_stats.ability_power >= 90 and active_stats.attack_damage < 140:
-            style_votes["ap_burst"] += 1.4
-            style_votes["ap_dps"] += 1.0
+        if active_stats.ability_power >= 75 and active_stats.attack_damage < 135:
+            style_votes["ap_burst"] += 1.35
+            style_votes["ap_dps"] += 0.95
             ap_gold = max(ap_gold, active_stats.ability_power * 18.0)
-        if active_stats.crit_chance >= 0.25:
-            style_votes["ad_crit"] += 1.8
-            ad_gold = max(ad_gold, 2200.0)
-        if active_stats.armor_pen_flat >= 15:
-            style_votes["ad_lethality"] += 1.6
-            ad_gold = max(ad_gold, 2200.0)
+        if active_stats.crit_chance >= 0.20:
+            style_votes["ad_crit"] += 1.7
+            ad_gold = max(ad_gold, 1800.0)
+        if active_stats.armor_pen_flat >= 10:
+            style_votes["ad_lethality"] += 1.5
+            ad_gold = max(ad_gold, 1800.0)
+            leth_gold = max(leth_gold, 1400.0)
         if active_stats.max_health >= 3200 and (active_stats.armor >= 120 or active_stats.magic_resist >= 100):
             style_votes["tank"] += 1.4
             tank_gold = max(tank_gold, 2400.0)
+        if active_stats.life_steal >= 0.08 or active_stats.omnivamp >= 0.08:
+            has_vamp_item = True
 
     top_obs_style = max(style_votes, key=lambda key: style_votes[key])
     top_obs_score = style_votes[top_obs_style]
     detected_style = prior.default_style
+
+    # Fast holistic switch: react from 850G+ unambiguous starting components (e.g. Lost Chapter 1200G, Dirk 1000G)
     if (
-        top_obs_score >= 1.5
-        and (nonboot_gold >= 1600 or active_stats is not None)
-        and (top_obs_style in prior.allowed_styles or top_obs_score >= 2.2)
+        top_obs_score >= 0.85
+        and (nonboot_gold >= 850 or active_stats is not None)
+        and (top_obs_style in prior.allowed_styles or top_obs_score >= 1.8 or (nonboot_gold >= 1000 and style_votes[prior.default_style] < 0.25))
     ):
         detected_style = top_obs_style
 
@@ -296,35 +366,47 @@ def _infer_player(
     off_meta_note = ""
     champ_name = player.champion_name or (champion.name if champion else f"英雄 {player.champion_id}")
     prior_family = STYLE_DAMAGE_FAMILY.get(prior.default_style, "ap")
-    obs_family = STYLE_DAMAGE_FAMILY.get(detected_style, prior_family)
 
-    if nonboot_gold >= 1800:
-        if prior.default_style == "tank" and ap_gold >= 2000 and tank_gold < 1200:
-            detected_style = "ap_burst"
+    if nonboot_gold >= 1000:
+        if prior.default_style == "tank" and ap_gold >= 1100 and tank_gold < 800:
+            detected_style = "ap_burst" if style_votes["ap_burst"] >= style_votes["ap_dps"] else "ap_dps"
             off_meta = True
             item_hint = f"（{signature_ap_item}）" if signature_ap_item else ""
             off_meta_note = f"敌方{champ_name}实装为 AP 爆发{item_hint}，按法师防范，勿误判为纯坦"
-        elif prior_family == "ad" and ap_gold >= 2000 and ad_gold < 1200:
+        elif prior.default_style == "tank" and leth_gold >= 1000 and tank_gold < 800:
+            detected_style = "ad_lethality"
+            off_meta = True
+            item_hint = f"（{signature_ad_item}）" if signature_ad_item else ""
+            off_meta_note = f"敌方{champ_name}实装为穿甲爆发{item_hint}，注意防范突进秒杀"
+        elif prior_family == "ad" and ap_gold >= 1100 and ad_gold < 700:
             detected_style = "ap_burst" if style_votes["ap_burst"] >= style_votes["ap_dps"] else "ap_dps"
             off_meta = True
             item_hint = f"（{signature_ap_item}）" if signature_ap_item else ""
             off_meta_note = f"敌方{champ_name}实装为 AP 路线{item_hint}，法伤威胁上升"
-        elif prior_family == "ap" and ad_gold >= 2000 and ap_gold < 1200:
+        elif prior_family in ("ap", "support") and ad_gold >= 1100 and ap_gold < 700:
+            if style_votes["ad_onhit"] >= max(style_votes["ad_crit"], style_votes["ad_lethality"]):
+                detected_style = "ad_onhit"
+            elif style_votes["ad_crit"] >= style_votes["ad_lethality"]:
+                detected_style = "ad_crit"
+            else:
+                detected_style = "ad_lethality"
             off_meta = True
             item_hint = f"（{signature_ad_item}）" if signature_ad_item else ""
             off_meta_note = f"敌方{champ_name}实装为 AD 路线{item_hint}，物理威胁上升"
-        elif prior_family in ("ad", "ap") and tank_gold >= 2400 and max(ad_gold, ap_gold) < 1200:
+        elif prior_family in ("ad", "ap") and tank_gold >= 2000 and max(ad_gold, ap_gold) < 1000:
             detected_style = "tank"
             off_meta = True
             item_hint = f"（{signature_tank_item}）" if signature_tank_item else ""
             off_meta_note = f"敌方{champ_name}走肉装坦克{item_hint}，注意百分比穿透"
-        elif obs_family != prior_family and nonboot_gold >= 2600:
-            off_meta = True
-            off_meta_note = f"敌方{champ_name}当前实装偏向 {STYLE_LABELS.get(detected_style, detected_style)}"
+        else:
+            obs_family = STYLE_DAMAGE_FAMILY.get(detected_style, prior_family)
+            if obs_family != prior_family and nonboot_gold >= 2200:
+                off_meta = True
+                off_meta_note = f"敌方{champ_name}当前实装偏向 {STYLE_LABELS.get(detected_style, detected_style)}"
 
-    blend = min(0.90, nonboot_gold / 3200.0) if nonboot_gold > 0 else 0.0
+    blend = min(0.92, nonboot_gold / 2600.0) if nonboot_gold > 0 else 0.0
     obs_dmg_total = ad_gold + ap_gold
-    if obs_dmg_total >= 800:
+    if obs_dmg_total >= 700:
         obs_ad = ad_gold / obs_dmg_total
         obs_ap = ap_gold / obs_dmg_total
         ad_ratio = prior.ad_ratio * (1.0 - blend) + obs_ad * blend
@@ -338,13 +420,13 @@ def _infer_player(
         ad_ratio /= dmg_sum
         ap_ratio /= dmg_sum
 
-    obs_tankiness = min(1.0, (tank_gold + 0.5 * (armor_item_gold + mr_item_gold)) / 4200.0)
-    if detected_style == "ap_burst" and prior.default_style == "tank" and off_meta:
+    obs_tankiness = min(1.0, (tank_gold + 0.5 * (armor_item_gold + mr_item_gold)) / 4000.0)
+    if detected_style in ("ap_burst", "ad_lethality") and prior.default_style == "tank" and off_meta:
         tankiness = min(0.25, obs_tankiness)
         frontline = False
     else:
         tankiness = prior.tankiness * (1.0 - 0.65 * blend) + obs_tankiness * (0.65 * blend)
-        if tank_gold >= 2600:
+        if tank_gold >= 2400:
             tankiness = max(tankiness, 0.72)
         frontline = prior.frontline if not off_meta else (detected_style in ("tank", "ad_bruiser"))
         if tankiness >= 0.68:
@@ -352,18 +434,23 @@ def _infer_player(
 
     heal_score = min(1.0, prior.heal_score + heal_item_bonus)
     shield_score = min(1.0, prior.shield_score + shield_item_bonus)
+    true_dmg_score = min(1.0, prior.true_dmg_score + true_item_bonus + (0.12 if _has_ignite_spell(player.summoner_spells) else 0.0))
     crit_score = min(1.0, prior.crit_score * (1.0 - 0.4 * blend) + min(1.0, crit_gold / 4500.0) * (0.4 * blend + 0.55))
     if detected_style == "ad_crit" and crit_gold >= 2600:
         crit_score = max(crit_score, 0.85)
-    elif detected_style in ("ap_burst", "ap_dps", "tank") and crit_gold == 0 and nonboot_gold >= 2000:
+    elif detected_style in ("ap_burst", "ap_dps", "tank") and crit_gold == 0 and nonboot_gold >= 1800:
         crit_score = min(crit_score, 0.1)
 
     as_score = min(1.0, prior.as_score * (1.0 - 0.35 * blend) + min(1.0, as_gold / 4200.0) * (0.35 * blend + 0.45))
     burst_score = prior.burst_score
-    if detected_style == "ap_burst" and off_meta:
-        burst_score = max(burst_score, 0.9)
+    if detected_style in ("ap_burst", "ad_lethality") and off_meta:
+        burst_score = max(burst_score, 0.88)
     poke_score = prior.poke_score
     cc_score = prior.cc_score
+    knockup_ratio = prior.knockup_ratio
+    tenacity_cc_score = cc_score * (1.0 - 0.85 * knockup_ratio)
+    knockup_cc_score = cc_score * knockup_ratio
+    has_suppression = prior.has_suppression
 
     tags: list[str] = []
     if tankiness >= 0.65:
@@ -374,8 +461,14 @@ def _infer_player(
         tags.append("高护盾")
     if crit_score >= 0.75:
         tags.append("高暴击")
-    if cc_score >= 0.75:
+    if has_suppression:
+        tags.append("压制控制")
+    elif knockup_cc_score >= 0.65:
+        tags.append("击飞强开")
+    elif cc_score >= 0.75:
         tags.append("强硬控")
+    if true_dmg_score >= 0.60:
+        tags.append("高真伤")
     if burst_score >= 0.80:
         tags.append("高爆发")
     if poke_score >= 0.80:
@@ -391,16 +484,22 @@ def _infer_player(
         detected_style=detected_style,
         ad_ratio=round(ad_ratio, 3),
         ap_ratio=round(ap_ratio, 3),
+        true_dmg_score=round(true_dmg_score, 3),
         tankiness=round(tankiness, 3),
         heal_score=round(heal_score, 3),
         shield_score=round(shield_score, 3),
         crit_score=round(crit_score, 3),
         as_score=round(as_score, 3),
         cc_score=round(cc_score, 3),
+        knockup_ratio=round(knockup_ratio, 3),
+        tenacity_cc_score=round(tenacity_cc_score, 3),
+        knockup_cc_score=round(knockup_cc_score, 3),
+        has_suppression=has_suppression,
         burst_score=round(burst_score, 3),
         poke_score=round(poke_score, 3),
         frontline=frontline,
         has_anti_heal=has_anti_heal,
+        has_vamp_item=has_vamp_item,
         has_armor_stack=armor_item_gold >= 1200,
         has_mr_stack=mr_item_gold >= 1200,
         team_auras=tuple(team_auras),
@@ -410,6 +509,63 @@ def _infer_player(
         off_meta_note=off_meta_note,
         tags=tuple(tags[:4]),
     )
+
+
+def _resolve_dynamic_role(
+    self_inf: _InferredPlayer,
+    active_style: str,
+    *,
+    other_ally_frontlines: int,
+) -> tuple[str, str, str]:
+    """Determine ``(role_key, role_label, role_submode)`` holistically from hero + items + team."""
+
+    prior = self_inf.prior
+    deaths = self_inf.player.deaths
+    kills = self_inf.player.kills
+
+    if active_style == "tank":
+        return "tank", "坦克 · 抗伤与续航", "tank_sustain"
+
+    if active_style == "enchanter":
+        return "enchanter", "软辅 · 护盾治疗增益", "enchanter"
+
+    if active_style == "ad_bruiser":
+        need_frontline = other_ally_frontlines == 0 or (deaths >= 4 and deaths >= kills + 2) or self_inf.tankiness >= 0.72
+        if need_frontline:
+            return "fighter", "战士 · 阵容前排抗伤", "fighter_frontline"
+        return "fighter", "战士 · 吸血持续输出", "fighter_vamp_dps"
+
+    if active_style == "ad_lethality":
+        if prior.base_role == "marksman" and not prior.is_melee:
+            return "marksman", "射手 · 穿甲远程输出", "marksman_poke"
+        return "assassin", "刺客 · 穿甲切人保命", "assassin_ad"
+
+    if active_style in ("ad_crit", "ad_onhit"):
+        if prior.is_melee and prior.base_role == "fighter":
+            if self_inf.tankiness >= 0.48:
+                return "fighter", "战士 · 半肉吸血输出", "fighter_vamp_dps"
+            return "fighter", "近战战士 · 切人吸血保命", "melee_carry"
+        return "marksman", "射手 · 持续输出保命", "marksman_dps"
+
+    if active_style == "ap_burst":
+        is_dive_ap = (
+            prior.base_role == "assassin"
+            or (prior.is_melee and (prior.frontline or self_inf.off_meta or prior.burst_score >= 0.75))
+        )
+        if is_dive_ap:
+            return "assassin", "刺客 · 法系突进秒人", "assassin_ap"
+        return "mage", "法师 · 爆发输出保命", "mage_burst"
+
+    if active_style == "ap_dps":
+        if prior.is_melee or prior.frontline or prior.base_role in ("fighter", "tank"):
+            need_frontline = other_ally_frontlines == 0 or (deaths >= 4 and deaths >= kills + 2)
+            if need_frontline:
+                return "fighter", "法坦战士 · 阵容前排抗伤", "fighter_frontline"
+            return "fighter", "法坦战士 · 吸血持续输出", "fighter_vamp_dps"
+        return "mage", "法师 · 持续消耗保命", "mage_dps"
+
+    fallback_role = prior.base_role if prior.base_role in ROLE_LABELS else "mage"
+    return fallback_role, ROLE_LABELS.get(fallback_role, "常规"), "default"
 
 
 def _compute_enemy_threats(enemies: list[_InferredPlayer], *, in_game: bool) -> None:
@@ -439,6 +595,243 @@ def _format_targets(targets: list[tuple[float, str]], limit: int = 2) -> tuple[s
         if len(result) >= limit:
             break
     return tuple(result)
+
+
+def _select_death_counter_items(
+    dominant_type: str,
+    *,
+    role_key: str,
+    active_style: str,
+    owned_ids: set[str],
+    owned_groups: set[str],
+    item_display_fn,
+    enemy_crit_high: bool = False,
+    enemy_as_high: bool = False,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Pick top 1-2 unowned, non-conflicting counter/survival items for the last death's dominant damage."""
+
+    candidates: list[str] = []
+    if dominant_type == "magic":
+        if role_key == "tank":
+            candidates = ["2504", "3065", "4401", "3211", "8020"]
+        elif role_key == "fighter":
+            candidates = ["3156", "3065", "3155", "3091", "2504"] if active_style in AD_STYLES else ["3065", "3102", "8020", "4632"]
+        elif role_key == "marksman":
+            candidates = ["3156", "3155", "3091", "3111"]
+        elif role_key == "assassin":
+            candidates = ["3156", "3155", "3814"] if active_style in AD_STYLES else ["3102", "4632", "3157"]
+        elif role_key == "enchanter":
+            candidates = ["3190", "3107", "3111"]
+        else:  # mage
+            candidates = ["3102", "4632", "3040"]
+    elif dominant_type == "physical":
+        if role_key == "tank":
+            if enemy_crit_high:
+                candidates = ["3143", "3082", "2502", "3047", "3075"]
+            elif enemy_as_high:
+                candidates = ["3110", "3075", "2502", "3047"]
+            else:
+                candidates = ["2502", "3143", "3075", "3047", "3068"]
+        elif role_key == "fighter":
+            candidates = ["6333", "3053", "3143", "3047"] if active_style in AD_STYLES else ["3157", "2420", "3047"]
+        elif role_key == "marksman":
+            candidates = ["6673", "3047", "3072"]
+        elif role_key == "assassin":
+            candidates = ["6333", "3814", "3047"] if active_style in AD_STYLES else ["3157", "2420"]
+        elif role_key == "enchanter":
+            candidates = ["3190", "3047"]
+        else:  # mage
+            candidates = ["3157", "2420", "3047"]
+    elif dominant_type == "true":
+        if role_key == "tank":
+            candidates = ["3083", "3110", "3084", "3121", "3190"] if enemy_as_high else ["3083", "3084", "3121", "3190"]
+        elif role_key == "fighter":
+            candidates = ["3053", "6610", "3748", "2501"] if active_style in AD_STYLES else ["4633", "3157"]
+        elif role_key == "marksman":
+            candidates = ["6673", "3072"]
+        else:
+            candidates = ["3157", "3814", "3040"]
+    else:  # mixed
+        if role_key == "tank":
+            candidates = ["6665", "2502", "3083", "3190"]
+        elif role_key == "fighter":
+            candidates = ["3053", "6333", "6665", "3065"] if active_style in AD_STYLES else ["3157", "6665", "3065"]
+        elif role_key == "marksman":
+            candidates = ["6673", "3072", "3156"]
+        elif role_key == "assassin":
+            candidates = ["3814", "6333", "3156"] if active_style in AD_STYLES else ["3157", "3102"]
+        else:
+            candidates = ["3157", "3040", "3102"]
+
+    picked_ids: list[str] = []
+    picked_names: list[str] = []
+    for iid in candidates:
+        if iid in owned_ids:
+            continue
+        rule = ITEM_RULES.get(iid)
+        if rule is None:
+            continue
+        if active_style not in rule.fit_styles and rule.exclusive_group != "boots":
+            continue
+        if rule.exclusive_group and rule.exclusive_group in owned_groups:
+            continue
+        if rule.is_component and any(up in owned_ids for up in rule.upgrades_to):
+            continue
+        nm, _pr, _tp = item_display_fn(iid)
+        picked_ids.append(iid)
+        picked_names.append(nm)
+        if len(picked_ids) >= 2:
+            break
+    return tuple(picked_ids), tuple(picked_names)
+
+
+def _resolve_last_death_profile(
+    snap: LiveGameSnapshot,
+    *,
+    enemy_infs: list[_InferredPlayer],
+    role_key: str,
+    active_style: str,
+    owned_ids: set[str],
+    owned_groups: set[str],
+    item_display_fn,
+    enemy_crit_high: bool,
+    enemy_as_high: bool,
+) -> tuple[DeathDamageProfile, tuple[str, ...]]:
+    """Fuse Left-Screen OCR death recap with 2999 ChampionKill attribution and generate item advice."""
+
+    ocr_prof = snap.death_recap_ocr
+    ev = snap.last_death_event
+    enemy_by_id = {e.player.champion_id: e for e in enemy_infs if e.player.champion_id > 0}
+
+    phys_s = 0.0
+    magic_s = 0.0
+    true_s = 0.0
+    total_dmg = 0
+    cc_dur = 0.0
+    source = "none"
+    killer_name = ""
+    assisters: tuple[str, ...] = ()
+    event_time = 0.0
+    conf = 0.0
+
+    if ocr_prof is not None and ocr_prof.available:
+        phys_s = ocr_prof.physical_share
+        magic_s = ocr_prof.magic_share
+        true_s = ocr_prof.true_share
+        total_dmg = ocr_prof.total_damage
+        cc_dur = ocr_prof.cc_duration
+        killer_name = ocr_prof.killer_champion_name
+        assisters = ocr_prof.assister_champion_names
+        conf = ocr_prof.confidence
+        source = "ocr_left_panel"
+        if ev is not None:
+            event_time = ev.event_time
+            if ev.killer_champion_name:
+                killer_name = ev.killer_champion_name
+            if ev.assister_champion_names:
+                assisters = ev.assister_champion_names
+            source = "hybrid"
+    elif ev is not None:
+        participants: list[tuple[float, _InferredPlayer]] = []
+        if ev.killer_champion_id and ev.killer_champion_id in enemy_by_id:
+            participants.append((1.70, enemy_by_id[ev.killer_champion_id]))
+        for acid in ev.assister_champion_ids:
+            if acid in enemy_by_id:
+                participants.append((0.85, enemy_by_id[acid]))
+        if not participants:
+            return DeathDamageProfile(available=False, source="none"), ()
+
+        p_acc = 0.0
+        m_acc = 0.0
+        t_acc = 0.0
+        for base_w, enemy in participants:
+            eff_w = base_w * max(0.75, enemy.threat_weight)
+            t_ratio = _clamp(enemy.true_dmg_score * 0.42, 0.0, 0.52)
+            rem = 1.0 - t_ratio
+            p_acc += eff_w * rem * enemy.ad_ratio
+            m_acc += eff_w * rem * enemy.ap_ratio
+            t_acc += eff_w * t_ratio
+        denom = max(1e-6, p_acc + m_acc + t_acc)
+        phys_s = round(p_acc / denom, 3)
+        magic_s = round(m_acc / denom, 3)
+        true_s = round(max(0.0, 1.0 - phys_s - magic_s), 3)
+        killer_name = ev.killer_champion_name
+        assisters = ev.assister_champion_names
+        event_time = ev.event_time
+        source = "event_attribution"
+        conf = 0.76
+    else:
+        return DeathDamageProfile(available=False, source="none"), ()
+
+    p_pct = round(phys_s * 100)
+    m_pct = round(magic_s * 100)
+    t_pct = max(0, 100 - p_pct - m_pct) if true_s >= 0.04 else 0
+    if t_pct == 0:
+        m_pct = max(0, 100 - p_pct)
+
+    if true_s >= 0.34 and true_s >= max(phys_s, magic_s) - 0.08:
+        dom_type = "true"
+        dom_label = f"真实伤害突出（真伤 {t_pct}% / 物理 {p_pct}% / 魔法 {m_pct}%）"
+        explain = "真伤无视双抗，宜撑生命值/护盾或减攻速"
+    elif magic_s >= 0.58 and magic_s - phys_s >= 0.14:
+        dom_type = "magic"
+        extra = f" / 真伤 {t_pct}%" if t_pct >= 8 else ""
+        dom_label = f"魔法伤害最高（魔法 {m_pct}% / 物理 {p_pct}%{extra}）"
+        explain = "针对高额法伤爆发/消耗补魔抗与法术护盾保命"
+    elif phys_s >= 0.58 and phys_s - magic_s >= 0.14:
+        dom_type = "physical"
+        extra = f" / 真伤 {t_pct}%" if t_pct >= 8 else ""
+        dom_label = f"物理伤害最高（物理 {p_pct}% / 魔法 {m_pct}%{extra}）"
+        explain = "针对物理爆发/普攻补护甲、减伤或金身盾弓保命"
+    else:
+        dom_type = "mixed"
+        extra = f" / 真伤 {t_pct}%" if t_pct >= 8 else ""
+        dom_label = f"物法混合伤害（物理 {p_pct}% / 魔法 {m_pct}%{extra}）"
+        explain = "承受物法混合集火，宜补双抗或护盾/延缓流血保命"
+
+    rec_ids, rec_names = _select_death_counter_items(
+        dom_type,
+        role_key=role_key,
+        active_style=active_style,
+        owned_ids=owned_ids,
+        owned_groups=owned_groups,
+        item_display_fn=item_display_fn,
+        enemy_crit_high=enemy_crit_high,
+        enemy_as_high=enemy_as_high,
+    )
+
+    who_bits: list[str] = []
+    if killer_name:
+        who_bits.append(f"击杀：{killer_name}")
+    if assisters:
+        who_bits.append(f"助攻：{'/'.join(assisters[:2])}")
+    who_suffix = f"（{'，'.join(who_bits)}）" if who_bits else ""
+
+    if rec_names:
+        rec_focus = f"上次阵亡{dom_label}{who_suffix} → 推荐补【{' / '.join(rec_names)}】（{explain}）"
+    else:
+        rec_focus = f"上次阵亡{dom_label}{who_suffix} → {explain}"
+
+    return (
+        DeathDamageProfile(
+            available=True,
+            source=source,
+            event_time=event_time,
+            physical_share=phys_s,
+            magic_share=magic_s,
+            true_share=true_s,
+            total_damage=total_dmg,
+            cc_duration=cc_dur,
+            dominant_type=dom_type,
+            dominant_label=dom_label,
+            killer_champion_name=killer_name,
+            assister_champion_names=assisters,
+            recommended_focus=rec_focus,
+            recommended_item_names=rec_names,
+            confidence=conf,
+        ),
+        rec_ids,
+    )
 
 
 def recommend_build(
@@ -501,6 +894,9 @@ def recommend_build(
     crit_pressure = 0.0
     as_pressure = 0.0
     cc_pressure = 0.0
+    tenacity_cc_pressure = 0.0
+    knockup_cc_pressure = 0.0
+    true_dmg_pressure = 0.0
     burst_pressure = 0.0
     ad_burst_pressure = 0.0
     ap_burst_pressure = 0.0
@@ -508,6 +904,9 @@ def recommend_build(
     armor_stackers = 0
     mr_stackers = 0
     pick_cc_targets: list[tuple[float, str]] = []
+    suppression_targets: list[tuple[float, str]] = []
+    knockup_targets: list[tuple[float, str]] = []
+    true_dmg_targets: list[tuple[float, str]] = []
 
     tank_targets: list[tuple[float, str]] = []
     heal_targets: list[tuple[float, str]] = []
@@ -515,11 +914,11 @@ def recommend_build(
     crit_targets: list[tuple[float, str]] = []
     as_targets: list[tuple[float, str]] = []
     cc_targets: list[tuple[float, str]] = []
+    tenacity_cc_targets: list[tuple[float, str]] = []
     ad_burst_targets: list[tuple[float, str]] = []
     ap_burst_targets: list[tuple[float, str]] = []
     poke_targets: list[tuple[float, str]] = []
 
-    # Distinct enemy counts per threat axis (used to distinguish solo vs dual/multi threat).
     ad_carry_count = 0
     ap_carry_count = 0
     crit_threat_count = 0
@@ -528,10 +927,15 @@ def recommend_build(
     shield_threat_count = 0
     tank_threat_count = 0
     cc_threat_count = 0
+    tenacity_cc_count = 0
+    knockup_cc_count = 0
+    suppression_count = 0
+    fed_suppressor = False
     burst_threat_count = 0
     ad_burst_count = 0
     ap_burst_count = 0
     poke_threat_count = 0
+    true_dmg_count = 0
     extreme_solo_healer: _InferredPlayer | None = None
 
     for enemy in enemy_infs:
@@ -551,6 +955,13 @@ def recommend_build(
                 ad_carry_count += 1
             if enemy.ap_ratio >= 0.65:
                 ap_carry_count += 1
+
+        if enemy.true_dmg_score >= 0.55:
+            val = w * enemy.true_dmg_score
+            true_dmg_pressure += val
+            true_dmg_targets.append((val, ename))
+            if w >= 0.85:
+                true_dmg_count += 1
 
         if enemy.tankiness >= 0.55:
             val = w * enemy.tankiness
@@ -586,15 +997,37 @@ def recommend_build(
             as_targets.append((val, ename))
             if w >= 0.85:
                 as_threat_count += 1
+
+        alias_k = (enemy.champion.alias if enemy.champion else "").casefold()
+        if enemy.has_suppression or alias_k in _SUPPRESSION_ALIASES:
+            suppression_count += 1
+            suppression_targets.append((w * 1.2, ename))
+            if w >= 1.12:
+                fed_suppressor = True
+
         if enemy.cc_score >= 0.60:
             val = w * enemy.cc_score
             cc_pressure += val
             cc_targets.append((val, ename))
             if enemy.cc_score >= 0.70:
                 cc_threat_count += 1
-            alias_k = (enemy.champion.alias if enemy.champion else "").casefold()
-            if alias_k in _SUPPRESSION_OR_PICK_ALIASES:
-                pick_cc_targets.append((val, ename))
+
+            if enemy.knockup_cc_score >= 0.50:
+                k_val = w * enemy.knockup_cc_score
+                knockup_cc_pressure += k_val
+                knockup_targets.append((k_val, ename))
+                if enemy.knockup_ratio >= 0.70:
+                    knockup_cc_count += 1
+
+            if enemy.tenacity_cc_score >= 0.42:
+                t_val = w * enemy.tenacity_cc_score
+                tenacity_cc_pressure += t_val
+                tenacity_cc_targets.append((t_val, ename))
+                if enemy.tenacity_cc_score >= 0.52:
+                    tenacity_cc_count += 1
+                if alias_k in _CLEANSABLE_PICK_CC_ALIASES:
+                    pick_cc_targets.append((t_val, ename))
+
         if enemy.burst_score >= 0.68:
             val = w * enemy.burst_score
             burst_pressure += val
@@ -621,7 +1054,6 @@ def recommend_build(
     enemy_ad_share = round(enemy_ad_sum / enemy_dmg_total, 3) if enemy_dmg_total > 0 else 0.5
     enemy_ap_share = round(1.0 - enemy_ad_share, 3) if enemy_dmg_total > 0 else 0.5
 
-    # Classify enemy carry pattern: single_carry vs multi_carry vs normal.
     active_carries = sorted(
         (e for e in enemy_infs if e.is_active_carry),
         key=lambda e: (e.threat_weight, e.player.item_gold),
@@ -637,6 +1069,9 @@ def recommend_build(
     multi_shield = shield_threat_count >= 2
     multi_tank = tank_threat_count >= 2
     multi_cc = cc_threat_count >= 2
+    multi_tenacity_cc = tenacity_cc_count >= 2
+    multi_knockup_cc = knockup_cc_count >= 2
+    predominantly_knockup = knockup_cc_count >= 1 and tenacity_cc_count == 0 and suppression_count == 0
     multi_burst = burst_threat_count >= 2
     multi_ad_burst = ad_burst_count >= 2
     multi_ap_burst = ap_burst_count >= 2
@@ -682,7 +1117,6 @@ def recommend_build(
         threat_pattern_label = "常规对局 · 优先核心装"
         strategy_advice = "敌方暂无明显双核/多核压制，优先按顺序做出英雄高胜率核心装。"
 
-    # Only allow defensive counter items to overtake core builds when facing dual/multi threats.
     allow_defense_counters = threat_pattern == "multi_carry"
 
     # Ally team aggregation.
@@ -700,6 +1134,7 @@ def recommend_build(
 
     other_ally_frontlines = sum(1 for a in ally_infs if a.frontline)
     ally_frontline_count = other_ally_frontlines + (1 if self_inf.frontline else 0)
+    ally_has_enchanter = any(a.detected_style == "enchanter" for a in ally_infs)
 
     ally_anti_heal_carriers: list[str] = []
     ally_has_aoe_anti_heal = False
@@ -729,73 +1164,18 @@ def recommend_build(
         for e in sorted(enemy_infs, key=lambda item: (item.threat_weight, item.player.item_gold), reverse=True)
     )
 
-    threat_badges: list[str] = []
-    if enemy_infs:
-        if threat_pattern == "single_carry" and carry_names:
-            threat_badges.append(f"单核:{carry_names[0]} · 优先切杀")
-        elif threat_pattern == "multi_carry":
-            threat_badges.append("双核/多核 · 可针对")
-        else:
-            threat_badges.append("核心装优先")
-        if enemy_ad_share >= 0.65:
-            threat_badges.append(f"敌方偏物理 {round(enemy_ad_share * 100)}%")
-        elif enemy_ap_share >= 0.65:
-            threat_badges.append(f"敌方偏法伤 {round(enemy_ap_share * 100)}%")
-        else:
-            threat_badges.append(f"敌方双修 {round(enemy_ad_share * 100)}%AD/{round(enemy_ap_share * 100)}%AP")
-        if multi_heal:
-            threat_badges.append("多回复")
-        if multi_shield:
-            threat_badges.append("多护盾")
-        if multi_crit:
-            threat_badges.append("双暴击")
-        if multi_tank:
-            threat_badges.append("多前排")
-        if multi_cc and cc_pressure >= 1.5:
-            threat_badges.append("多硬控")
-        if multi_poke and poke_pressure >= 1.4:
-            threat_badges.append("多Poke")
-    elif snap.enemy_team.hidden_count > 0:
-        threat_badges.append("敌方阵容未公开（选人阶段）")
-
-    context = MatchupContext(
-        stage=stage,
-        threat_pattern=threat_pattern,
-        threat_pattern_label=threat_pattern_label,
-        strategy_advice=strategy_advice,
-        carry_threats=carry_names[:3],
-        enemy_known_count=len(enemy_infs),
-        enemy_hidden_count=snap.enemy_team.hidden_count,
-        enemy_ad_share=enemy_ad_share,
-        enemy_ap_share=enemy_ap_share,
-        enemy_tank_pressure=round(tank_pressure, 2),
-        enemy_heal_pressure=round(heal_pressure, 2),
-        enemy_shield_pressure=round(shield_pressure, 2),
-        enemy_crit_pressure=round(crit_pressure, 2),
-        enemy_as_pressure=round(as_pressure, 2),
-        enemy_cc_pressure=round(cc_pressure, 2),
-        enemy_burst_pressure=round(burst_pressure, 2),
-        enemy_poke_pressure=round(poke_pressure, 2),
-        ally_ad_share=ally_ad_share,
-        ally_ap_share=ally_ap_share,
-        ally_frontline_count=ally_frontline_count,
-        ally_anti_heal_carriers=tuple(ally_anti_heal_carriers),
-        ally_team_auras=tuple(f"{_TEAM_AURA_LABELS.get(k, k)}({v})" for k, v in ally_auras.items()),
-        enemy_threats=enemy_threats,
-        threat_badges=tuple(threat_badges),
-    )
-
-    # --------------------------------------- Stage 3: Style lock & constraints
+    # --------------------------------------- Stage 3: Style, Role & Last Death
     augment_tags = extract_augment_synergies(selected_augments)
+    self_has_cleanse = _has_cleanse_spell(effective_self.summoner_spells)
     style_locked = (
         self_inf.complete_count >= 1
-        or self_inf.nonboot_gold >= 2200
+        or self_inf.nonboot_gold >= 1200
         or (
             effective_stats is not None
             and (
-                effective_stats.ability_power >= 95
+                effective_stats.ability_power >= 90
                 or effective_stats.crit_chance >= 0.25
-                or effective_stats.armor_pen_flat >= 15
+                or effective_stats.armor_pen_flat >= 12
             )
         )
     )
@@ -807,14 +1187,17 @@ def recommend_build(
         active_style = preferred_style
         route_reason = f"已按手动选择路线：{STYLE_LABELS[active_style]}"
     elif style_locked:
-        route_reason = (
-            f"当前已成型 {STYLE_LABELS.get(active_style, active_style)}，"
-            + (
-                "敌方双核/多核压力大，可结合局势补针对装"
-                if allow_defense_counters
-                else "优先补齐核心装提升秒杀与持续输出能力"
+        if self_inf.off_meta:
+            route_reason = f"识别到已购装备走 {STYLE_LABELS.get(active_style, active_style)}，已按当前实际流派动态调整"
+        else:
+            route_reason = (
+                f"当前已成型 {STYLE_LABELS.get(active_style, active_style)}，"
+                + (
+                    "敌方双核/多核压力大，可结合局势补针对装"
+                    if allow_defense_counters
+                    else "优先补齐核心装提升秒杀与持续输出能力"
+                )
             )
-        )
     else:
         allowed = self_inf.prior.allowed_styles
         ad_options = [s for s in allowed if s in AD_STYLES]
@@ -845,6 +1228,12 @@ def recommend_build(
             active_style = "ad_onhit"
             route_reason = "敌方多前排高坦度，特效攻速流打肉效率显著优于纯穿甲/爆发"
 
+    role_key, role_label, role_submode = _resolve_dynamic_role(
+        self_inf,
+        active_style,
+        other_ally_frontlines=other_ally_frontlines,
+    )
+
     owned_ids: set[str] = set()
     owned_groups: set[str] = set()
     boots_owned = False
@@ -869,6 +1258,87 @@ def recommend_build(
         types = ref.types
         return name, price, types
 
+    last_death, death_counter_ids = _resolve_last_death_profile(
+        snap,
+        enemy_infs=enemy_infs,
+        role_key=role_key,
+        active_style=active_style,
+        owned_ids=owned_ids,
+        owned_groups=owned_groups,
+        item_display_fn=_item_display,
+        enemy_crit_high=(multi_crit or crit_pressure >= 1.1),
+        enemy_as_high=(multi_as or as_pressure >= 1.2),
+    )
+
+    threat_badges: list[str] = []
+    if enemy_infs:
+        if threat_pattern == "single_carry" and carry_names:
+            threat_badges.append(f"单核:{carry_names[0]} · 优先切杀")
+        elif threat_pattern == "multi_carry":
+            threat_badges.append("双核/多核 · 可针对")
+        else:
+            threat_badges.append("核心装优先")
+        if enemy_ad_share >= 0.65:
+            threat_badges.append(f"敌方偏物理 {round(enemy_ad_share * 100)}%")
+        elif enemy_ap_share >= 0.65:
+            threat_badges.append(f"敌方偏法伤 {round(enemy_ap_share * 100)}%")
+        else:
+            threat_badges.append(f"敌方双修 {round(enemy_ad_share * 100)}%AD/{round(enemy_ap_share * 100)}%AP")
+        if last_death.available:
+            if last_death.dominant_type == "magic":
+                threat_badges.append(f"上次致死:魔法 {round(last_death.magic_share * 100)}%")
+            elif last_death.dominant_type == "physical":
+                threat_badges.append(f"上次致死:物理 {round(last_death.physical_share * 100)}%")
+            elif last_death.dominant_type == "true":
+                threat_badges.append(f"上次致死:真伤 {round(last_death.true_share * 100)}%")
+        if multi_heal:
+            threat_badges.append("多回复")
+        if multi_shield:
+            threat_badges.append("多护盾")
+        if multi_crit:
+            threat_badges.append("双暴击")
+        if multi_tank:
+            threat_badges.append("多前排")
+        if suppression_count >= 1:
+            threat_badges.append("有压制控")
+        elif multi_knockup_cc and predominantly_knockup:
+            threat_badges.append("多击飞(水银无效)")
+        elif multi_tenacity_cc and tenacity_cc_pressure >= 1.2:
+            threat_badges.append("多硬控")
+        if multi_poke and poke_pressure >= 1.4:
+            threat_badges.append("多Poke")
+        if true_dmg_count >= 1 and true_dmg_pressure >= 0.85:
+            threat_badges.append("高真伤")
+    elif snap.enemy_team.hidden_count > 0:
+        threat_badges.append("敌方阵容未公开（选人阶段）")
+
+    context = MatchupContext(
+        stage=stage,
+        threat_pattern=threat_pattern,
+        threat_pattern_label=threat_pattern_label,
+        strategy_advice=strategy_advice,
+        carry_threats=carry_names[:3],
+        enemy_known_count=len(enemy_infs),
+        enemy_hidden_count=snap.enemy_team.hidden_count,
+        enemy_ad_share=enemy_ad_share,
+        enemy_ap_share=enemy_ap_share,
+        enemy_tank_pressure=round(tank_pressure, 2),
+        enemy_heal_pressure=round(heal_pressure, 2),
+        enemy_shield_pressure=round(shield_pressure, 2),
+        enemy_crit_pressure=round(crit_pressure, 2),
+        enemy_as_pressure=round(as_pressure, 2),
+        enemy_cc_pressure=round(cc_pressure, 2),
+        enemy_burst_pressure=round(burst_pressure, 2),
+        enemy_poke_pressure=round(poke_pressure, 2),
+        ally_ad_share=ally_ad_share,
+        ally_ap_share=ally_ap_share,
+        ally_frontline_count=ally_frontline_count,
+        ally_anti_heal_carriers=tuple(ally_anti_heal_carriers),
+        ally_team_auras=tuple(f"{_TEAM_AURA_LABELS.get(k, k)}({v})" for k, v in ally_auras.items()),
+        enemy_threats=enemy_threats,
+        threat_badges=tuple(threat_badges),
+    )
+
     # ------------------------------------------------ Stage 4A: Boots ranking
     boot_candidates: list[RecommendedItem] = []
     baseline_boots = {b.id for b in (self_inf.build.boots if self_inf.build else ())}
@@ -886,47 +1356,60 @@ def recommend_build(
         if bid == "3047":
             if enemy_infs and (
                 (multi_ad or multi_crit or multi_as)
-                or (active_style == "tank" and enemy_ad_share >= 0.60)
+                or (role_key in ("tank", "fighter") and enemy_ad_share >= 0.60)
+                or (last_death.available and last_death.dominant_type == "physical" and role_key in ("tank", "fighter"))
             ):
-                bonus = 24.0 if active_style in ("tank", "ad_bruiser") else 14.0
+                bonus = 24.0 if role_key in ("tank", "fighter") else 14.0
                 if multi_crit:
                     bonus += 10.0
+                if last_death.available and last_death.dominant_type == "physical":
+                    bonus += 6.0
                 score += bonus
                 reasons.append(
                     f"敌方物理占比 {round(enemy_ad_share * 100)}%"
                     + ("且多暴击/普攻核" if multi_crit or multi_as else "")
                 )
                 targets.extend(_format_targets(crit_targets or as_targets))
-            elif active_style == "tank":
+            elif role_key == "tank":
                 score += 6.0
                 reasons.append("前排承伤常规护甲鞋")
         elif bid == "3111":
-            if enemy_infs and (
-                (multi_cc and cc_pressure >= 1.3)
-                or multi_ap
-                or (active_style == "tank" and enemy_ap_share >= 0.62)
-            ):
-                bonus = 24.0 if active_style in ("tank", "ad_bruiser") else 16.0
-                if multi_cc and cc_pressure >= 1.6:
-                    bonus += 10.0
+            # IMPORTANT: Tenacity does NOT reduce Knockup/Airborne duration!
+            # Only trigger CC bonus on tenacity_cc_pressure, NOT knockup_cc_pressure.
+            tenacity_needed = multi_tenacity_cc and tenacity_cc_pressure >= 1.15
+            ap_heavy = multi_ap or (role_key in ("tank", "fighter") and enemy_ap_share >= 0.60) or (
+                last_death.available and last_death.dominant_type == "magic" and role_key in ("tank", "fighter")
+            )
+            if enemy_infs and (tenacity_needed or ap_heavy):
+                bonus = 24.0 if role_key in ("tank", "fighter") else 15.0
+                if tenacity_needed and tenacity_cc_pressure >= 1.45:
+                    bonus += 9.0
+                if last_death.available and last_death.dominant_type == "magic":
+                    bonus += 6.0
                 score += bonus
                 parts = []
-                if multi_cc and cc_pressure >= 1.3:
-                    parts.append("多硬控需韧性")
-                if multi_ap or enemy_ap_share >= 0.62:
+                if tenacity_needed:
+                    parts.append("多可减免硬控需韧性")
+                if ap_heavy or enemy_ap_share >= 0.60:
                     parts.append(f"法伤占比 {round(enemy_ap_share * 100)}%")
                 reasons.append("敌方" + "且".join(parts))
-                targets.extend(_format_targets(cc_targets))
-            elif active_style in ("tank", "ad_bruiser"):
-                score += 4.0
+                targets.extend(_format_targets(tenacity_cc_targets or ap_burst_targets))
+            elif predominantly_knockup and enemy_ap_share < 0.52:
+                # Avoid misleading players into buying Merc Treads solely for knockups.
+                score -= 6.0
+            elif role_key in ("tank", "fighter"):
+                score += 3.0
         elif bid == "3020":
-            if active_style in AP_STYLES:
-                score += 22.0
-                reasons.append("法师核心爆发穿抗鞋")
+            if active_style in AP_STYLES and role_key in ("mage", "assassin"):
+                score += 24.0
+                reasons.append("法师/法刺核心固定法穿爆发鞋")
+            elif active_style in AP_STYLES:
+                score += 18.0
+                reasons.append("提升魔法穿透输出")
         elif bid == "3006":
             if active_style in ("ad_crit", "ad_onhit"):
-                score += 22.0
-                reasons.append("攻速手感与核心输出节奏")
+                score += 23.0
+                reasons.append("攻速手感与核心持续输出节奏")
         elif bid == "3158":
             if active_style in ("enchanter", "ad_lethality", "ap_burst", "ap_dps"):
                 score += 18.0
@@ -935,9 +1418,13 @@ def recommend_build(
                 score += 8.0
                 reasons.append("联动急速海克斯")
         elif bid == "3009":
-            if enemy_infs and multi_poke:
-                score += 12.0
-                reasons.append("移速与减速抗性利于躲避多 Poke")
+            if enemy_infs and (multi_poke or (multi_knockup_cc and predominantly_knockup)):
+                score += 14.0
+                reasons.append(
+                    "高移速利于走位规避击飞强开与减速"
+                    if multi_knockup_cc and predominantly_knockup
+                    else "移速与减速抗性利于躲避多 Poke"
+                )
         elif bid == "3008" and enemy_infs and multi_poke and active_style in AD_STYLES:
             score += 13.0
             reasons.append("大乱斗全能吸血对抗多消耗")
@@ -964,8 +1451,25 @@ def recommend_build(
     recommended_boots = tuple(boot_candidates[:2])
 
     # --------------------------------------- Stage 4B: Quick counter components
-    # Strictly gated: only recommend quick counter components when facing dual/multi
-    # counter threats (or an extreme hyper-fed solo drain tank that cannot be bursted).
+    # Eligibility rule for QSS (3140):
+    # - NEVER for fighters/tanks/mages/enchanters;
+    # - NEVER for pure knockup CC;
+    # - NEVER when player already carries Summoner Cleanse (净化) unless facing true Suppression;
+    # - For AD assassins, ONLY when facing true Suppression (otherwise Edge of Night is superior).
+    qss_role_eligible = (
+        role_key == "marksman"
+        or (role_key == "assassin" and active_style in AD_STYLES and suppression_count >= 1)
+    )
+    qss_cc_triggered = (
+        suppression_count >= 1 and (allow_defense_counters or fed_suppressor)
+    ) or (
+        allow_defense_counters
+        and role_key == "marksman"
+        and not self_has_cleanse
+        and multi_tenacity_cc
+        and (tenacity_cc_pressure >= 1.45 or (len(pick_cc_targets) >= 2 and tenacity_cc_pressure >= 1.15))
+    )
+
     quick_components: list[RecommendedItem] = []
     if enemy_infs and (empty_slots >= 1 or not snap.in_game):
         def _can_recommend_component(cid_item: str) -> bool:
@@ -978,7 +1482,7 @@ def recommend_build(
                 return False
             return not any(up in owned_ids for up in rule.upgrades_to)
 
-        # 1) 800G Anti-heal component: requires >=2 healers (or extreme solo drain-tank)
+        # 1) 800G Anti-heal component
         if not self_has_anti_heal and (multi_heal or extreme_solo_healer is not None):
             comp_id = (
                 "3916"
@@ -1014,34 +1518,46 @@ def recommend_build(
                     )
                 )
 
-        # Remaining defensive quick components ONLY trigger in multi_carry matches.
-        if allow_defense_counters:
-            # 2) 1300G QSS for AD carries vs >=2 heavy CC/pick threats
-            if multi_cc and (cc_pressure >= 1.7 or (len(pick_cc_targets) >= 2 and cc_pressure >= 1.35)) and _can_recommend_component("3140"):
-                name, price, types = _item_display("3140")
-                targets = _format_targets(pick_cc_targets or cc_targets)
-                score = 68.0 + min(20.0, cc_pressure * 9.0)
-                quick_components.append(
-                    RecommendedItem(
-                        id="3140",
-                        name=name,
-                        price=price,
-                        role="小件",
-                        score=round(_clamp(score, 0.0, 99.0), 1),
-                        priority="high" if score >= 80 else "medium",
-                        affordable=bool(snap.in_game and effective_gold >= price),
-                        reasons=(f"敌方多硬控（{'/'.join(targets)}），核心成型后可留水银解控",),
-                        counter_targets=targets,
-                        upgrade_to=("水银弯刀",),
-                        types=types,
-                    )
+        # 2) 1300G QSS: strictly gated by role, suppression/non-knockup CC, and Cleanse check
+        if qss_role_eligible and qss_cc_triggered and _can_recommend_component("3140"):
+            name, price, types = _item_display("3140")
+            if suppression_count >= 1:
+                targets = _format_targets(suppression_targets)
+                score = 78.0 + min(15.0, suppression_count * 7.0)
+                q_reason = f"敌方有压制大招（{'/'.join(targets)}），净化与韧性无效，脆皮需水银解控"
+            else:
+                targets = _format_targets(pick_cc_targets or tenacity_cc_targets)
+                score = 68.0 + min(18.0, tenacity_cc_pressure * 8.0)
+                q_reason = f"敌方多非击飞点控（{'/'.join(targets)}）且未带净化，核心成型后可补水银解控"
+            quick_components.append(
+                RecommendedItem(
+                    id="3140",
+                    name=name,
+                    price=price,
+                    role="小件",
+                    score=round(_clamp(score, 0.0, 99.0), 1),
+                    priority="high" if score >= 78 else "medium",
+                    affordable=bool(snap.in_game and effective_gold >= price),
+                    reasons=(q_reason,),
+                    counter_targets=targets,
+                    upgrade_to=("水银弯刀",),
+                    types=types,
                 )
+            )
 
-            # 3) 1000G Warden's Mail for tanks/bruisers vs >=2 crit or >=2 AS/AD carries
-            if (multi_crit or (multi_ad and multi_as)) and _can_recommend_component("3082"):
+        # Defensive quick components trigger in multi_carry matches OR when last_death confirms repeated/heavy fatal damage
+        death_def_trigger = last_death.available and (allow_defense_counters or effective_self.deaths >= 2)
+        if allow_defense_counters or death_def_trigger:
+            # 3) 1000G Warden's Mail for tanks/bruisers vs crit/AS or physical death
+            if (
+                (allow_defense_counters and (multi_crit or (multi_ad and multi_as)))
+                or (death_def_trigger and last_death.dominant_type == "physical" and (crit_pressure >= 0.8 or as_pressure >= 0.9))
+            ) and _can_recommend_component("3082"):
                 name, price, types = _item_display("3082")
                 targets = _format_targets(crit_targets or as_targets)
                 score = 72.0 + min(20.0, (crit_pressure + 0.5 * as_pressure) * 9.0)
+                if last_death.available and last_death.dominant_type == "physical":
+                    score += 6.0
                 quick_components.append(
                     RecommendedItem(
                         id="3082",
@@ -1051,23 +1567,31 @@ def recommend_build(
                         score=round(_clamp(score, 0.0, 99.0), 1),
                         priority="high" if score >= 78 else "medium",
                         affordable=bool(snap.in_game and effective_gold >= price),
-                        reasons=(f"敌方双/多暴击普攻核（{'/'.join(targets)}），1000G 减伤性价比极高",),
+                        reasons=(f"敌方暴击/普攻威胁高（{'/'.join(targets) or '物理核心'}），1000G 减伤极稳",),
                         counter_targets=targets,
                         upgrade_to=("兰顿之兆", "冰霜之心"),
                         types=types,
                     )
                 )
 
-            # 4) MR component for tanks/bruisers vs >=2 AP carries
-            if multi_ap:
-                mr_comp = "3211" if multi_poke else "1057"
+            # 4) MR / Anti-poke sustain component (Spectre's Cowl 3211 / Negatron 1057) for tanks/bruisers
+            if (allow_defense_counters and multi_ap) or (death_def_trigger and last_death.dominant_type == "magic"):
+                mr_comp = "3211" if (multi_poke or role_key == "tank") else "1057"
+                if not _can_recommend_component(mr_comp):
+                    mr_comp = "1057" if mr_comp == "3211" else "3211"
                 if _can_recommend_component(mr_comp):
                     name, price, types = _item_display(mr_comp)
-                    score = 70.0 + (enemy_ap_share - 0.5) * 40.0
+                    score = 71.0 + max(0.0, enemy_ap_share - 0.5) * 38.0
+                    if last_death.available and last_death.dominant_type == "magic":
+                        score += 7.0
                     reason = (
-                        f"敌方多 AP 消耗（法伤占比 {round(enemy_ap_share * 100)}%），幽魂斗篷续航显著"
-                        if mr_comp == "3211"
-                        else f"敌方多 AP 核（法伤占比 {round(enemy_ap_share * 100)}%），先补负极斗篷稳住魔抗"
+                        f"敌方法伤/消耗高（上次阵亡魔法占 {round(last_death.magic_share * 100)}%），幽魂斗篷兼顾魔抗与回血续航"
+                        if (mr_comp == "3211" and last_death.available and last_death.dominant_type == "magic")
+                        else (
+                            f"敌方多 AP 消耗（法伤占比 {round(enemy_ap_share * 100)}%），幽魂斗篷抗伤续航显著"
+                            if mr_comp == "3211"
+                            else f"敌方高法伤威胁（法伤占比 {round(enemy_ap_share * 100)}%），先补负极斗篷稳住魔抗"
+                        )
                     )
                     quick_components.append(
                         RecommendedItem(
@@ -1085,11 +1609,19 @@ def recommend_build(
                         )
                     )
 
-            # 5) Hexdrinker 1300G for AD vs >=2 AP burst threats
-            if multi_ap and multi_ap_burst and _can_recommend_component("3155"):
+            # 5) Hexdrinker 1300G for AD carries/assassins/fighters vs AP burst or magic death
+            if (
+                (allow_defense_counters and multi_ap and multi_ap_burst)
+                or (death_def_trigger and last_death.dominant_type == "magic" and last_death.magic_share >= 0.62)
+            ) and _can_recommend_component("3155"):
                 name, price, types = _item_display("3155")
                 targets = _format_targets(ap_burst_targets)
-                score = 70.0 + min(18.0, ap_burst_pressure * 10.0)
+                score = 71.0 + min(18.0, ap_burst_pressure * 10.0)
+                reason = (
+                    f"上次阵亡魔法伤害占 {round(last_death.magic_share * 100)}%，先补饮魔刀魔抗盾防秒杀"
+                    if (last_death.available and last_death.dominant_type == "magic")
+                    else f"敌方多 AP 爆发（{'/'.join(targets)}），先补饮魔刀防双核秒杀"
+                )
                 quick_components.append(
                     RecommendedItem(
                         id="3155",
@@ -1099,18 +1631,26 @@ def recommend_build(
                         score=round(_clamp(score, 0.0, 97.0), 1),
                         priority="high" if score >= 78 else "medium",
                         affordable=bool(snap.in_game and effective_gold >= price),
-                        reasons=(f"敌方多 AP 爆发（{'/'.join(targets)}），先补饮魔刀防双核秒杀",),
+                        reasons=(reason,),
                         counter_targets=targets,
                         upgrade_to=("玛莫提乌斯之噬",),
                         types=types,
                     )
                 )
 
-            # 6) Seeker's Armguard 1600G for AP vs >=2 AD burst threats
-            if multi_ad and multi_ad_burst and _can_recommend_component("2420"):
+            # 6) Seeker's Armguard 1600G for AP mages/assassins vs AD burst or physical death
+            if (
+                (allow_defense_counters and multi_ad and multi_ad_burst)
+                or (death_def_trigger and last_death.dominant_type == "physical" and last_death.physical_share >= 0.62)
+            ) and _can_recommend_component("2420"):
                 name, price, types = _item_display("2420")
                 targets = _format_targets(ad_burst_targets)
-                score = 69.0 + min(18.0, ad_burst_pressure * 9.0)
+                score = 70.0 + min(18.0, ad_burst_pressure * 9.0)
+                reason = (
+                    f"上次阵亡物理伤害占 {round(last_death.physical_share * 100)}%，护臂提供护甲与凝滞保命"
+                    if (last_death.available and last_death.dominant_type == "physical")
+                    else f"敌方多物理爆发（{'/'.join(targets)}），护臂提供关键保命凝滞"
+                )
                 quick_components.append(
                     RecommendedItem(
                         id="2420",
@@ -1120,9 +1660,35 @@ def recommend_build(
                         score=round(_clamp(score, 0.0, 96.0), 1),
                         priority="medium",
                         affordable=bool(snap.in_game and effective_gold >= price),
-                        reasons=(f"敌方多物理爆发（{'/'.join(targets)}），护臂提供关键保命凝滞",),
+                        reasons=(reason,),
                         counter_targets=targets,
                         upgrade_to=("中娅沙漏",),
+                        types=types,
+                    )
+                )
+
+            # 7) Verdant Barrier 1600G for AP mages/assassins vs heavy AP pick/death
+            if (
+                death_def_trigger
+                and last_death.dominant_type == "magic"
+                and last_death.magic_share >= 0.68
+                and _can_recommend_component("4632")
+            ):
+                name, price, types = _item_display("4632")
+                targets = _format_targets(ap_burst_targets or poke_targets)
+                score = 69.0 + min(15.0, ap_burst_pressure * 8.0)
+                quick_components.append(
+                    RecommendedItem(
+                        id="4632",
+                        name=name,
+                        price=price,
+                        role="小件",
+                        score=round(_clamp(score, 0.0, 95.0), 1),
+                        priority="medium",
+                        affordable=bool(snap.in_game and effective_gold >= price),
+                        reasons=(f"上次阵亡魔法伤害占 {round(last_death.magic_share * 100)}%，翠绿屏障法术护盾防先手秒杀",),
+                        counter_targets=targets,
+                        upgrade_to=("女妖面纱",),
                         types=types,
                     )
                 )
@@ -1131,8 +1697,6 @@ def recommend_build(
         quick_components = quick_components[:2]
 
     # --------------------------------------- Stage 4C: Complete item ranking
-    # Core-First baseline: hero's statistical core builds sit at 72-84 points so
-    # counter items ONLY overtake core items when facing dual/multi threats.
     core_base_score: dict[str, float] = {}
     core_order_note: dict[str, str] = {}
     if self_inf.build:
@@ -1173,6 +1737,8 @@ def recommend_build(
     scored_items: list[tuple[RecommendedItem, set[str]]] = []
     active_family = STYLE_DAMAGE_FAMILY.get(active_style, "ap")
     late_core_ready = self_inf.complete_count >= 2
+    first_core_done = self_inf.complete_count >= 1
+    death_counter_set = set(death_counter_ids)
 
     for iid in candidate_ids:
         ref = repo.get_item(iid)
@@ -1185,6 +1751,10 @@ def recommend_build(
             continue
         if active_style not in rule.fit_styles:
             continue
+        # Role gate on QSS complete item (3139 Mercurial Scimitar): never for fighters/tanks/mages/enchanters
+        if "qss" in rule.tags and iid == "3139" and not qss_role_eligible:
+            continue
+
         item_groups = _item_exclusive_groups(iid, ref)
         if item_groups & owned_groups:
             continue
@@ -1192,7 +1762,6 @@ def recommend_build(
         rtags = set(rule.tags)
         name, price, types = _item_display(iid)
         in_core = iid in core_base_score
-        # Non-core items start well below core baseline so they never crowd out core builds in normal/single-carry games.
         score = core_base_score.get(iid, 38.0 if rule.role == "核心" else 34.0)
         reasons: list[str] = []
         targets: list[str] = []
@@ -1201,15 +1770,112 @@ def recommend_build(
         if in_core and core_order_note.get(iid):
             reasons.append(core_order_note[iid])
 
-        # In single_carry matches, reinforce core kill/burst items instead of defensive detours.
-        if threat_pattern == "single_carry" and in_core and active_style != "tank":
+        if "aram_low_value" in rtags:
+            score -= 22.0
+
+        # ---- Role-Specific Tactical Weighting ----
+        if role_key in ("mage", "marksman", "assassin"):
+            # Output & Dive/Kill threshold comes first for carries & assassins
+            if in_core and not late_core_ready:
+                score += 4.5
+            if role_key == "assassin":
+                if rtags & {"burst_kill", "magic_pen_flat", "style_ad_lethality"}:
+                    score += 6.0
+                    if not in_core:
+                        reasons.append("刺客高穿透爆发，强化切后排斩杀线")
+                # Key dive survival item once 1st core is online (Edge of Night / Zhonya / DD / Maw)
+                if first_core_done and (rtags & {"spellshield", "stasis", "burst_mitigation"}):
+                    score += 9.0
+                    if not any("保命" in r or "切" in r for r in reasons):
+                        reasons.append("刺客进场切人关键容错保命")
+            elif role_key == "marksman":
+                if first_core_done and (rtags & {"anti_burst_shield", "lifesteal_vamp"}) and "qss" not in rtags:
+                    score += 6.5
+                    if not in_core and not any("保命" in r or "续航" in r for r in reasons):
+                        reasons.append("射手持续输出吸血/护盾保命")
+            elif role_key == "mage" and first_core_done and (rtags & {"stasis", "spellshield"}):
+                score += 6.0
+
+        elif role_key == "fighter":
+            # Fighters split into Vamp/Sustained DPS vs Team Frontline Mitigation
+            if role_submode == "fighter_vamp_dps":
+                if "lifesteal_vamp" in rtags and (in_core or rule.role == "核心" or first_core_done or allow_defense_counters):
+                    score += 10.5
+                    if not any("吸血" in r or "回血" in r for r in reasons):
+                        reasons.append("战士吸血续航与持续作战输出")
+                if first_core_done and "fighter_mitigation" in rtags:
+                    score += 6.5
+            elif role_submode == "melee_carry":
+                if in_core and not late_core_ready:
+                    score += 4.5
+                if (first_core_done or allow_defense_counters) and ("lifesteal_vamp" in rtags or "anti_burst_shield" in rtags):
+                    score += 9.5
+                    if not any("吸血" in r or "保命" in r for r in reasons):
+                        reasons.append("近战切入吸血与防秒保命")
+            else:  # fighter_frontline
+                if "fighter_mitigation" in rtags or (rtags & {"armor_def", "mr_def", "hp_stack"}):
+                    score += 12.5
+                    if not any("前排" in r or "抗伤" in r for r in reasons):
+                        reasons.append("己方缺纯坦前排，战士补半肉抗伤站场")
+                if iid == "3065" and (self_inf.heal_score >= 0.45 or self_inf.has_vamp_item or self_inf.shield_score >= 0.45):
+                    score += 11.0
+                    reasons.append("振奋放大自身吸血/回血与护盾 25%")
+
+        elif role_key == "tank" and "tank_sustain" in rtags:
+            # Tanks prioritize Targeted Mitigation + ARAM Sustain (no fountain healing)
+            if iid == "2502":  # Unending Despair
+                score += 13.0 + (5.0 if enemy_ad_share >= 0.48 else 0.0)
+                reasons.append("团战周围持续吸取回血，兼顾前排抗伤与续航")
+            elif iid == "3083":  # Warmog's Armor (respect bonus HP threshold!)
+                if first_core_done or self_inf.nonboot_gold >= 1800 or "hp_stack" in augment_tags:
+                    score += 14.0 + (8.0 if (multi_poke or poke_pressure >= 1.0) else 0.0)
+                    reasons.append("大乱斗脱战回满血核心续航，避免残血无法开团")
+                else:
+                    score -= 6.0
+            elif iid == "3065":  # Spirit Visage
+                has_sustain_synergy = (
+                    self_inf.heal_score >= 0.40
+                    or self_inf.shield_score >= 0.40
+                    or ally_has_enchanter
+                    or bool(owned_ids & {"2502", "3083", "3119", "3121", "3084"})
+                )
+                if enemy_ap_share >= 0.35 or has_sustain_synergy:
+                    score += 11.0 + (6.0 if has_sustain_synergy else 0.0)
+                    reasons.append("魔抗承伤并放大 25% 治疗与护盾续航")
+            elif iid in ("3119", "3121"):
+                score += 9.0
+                reasons.append("蓝量转高频护盾，增强前排持续抗伤")
+
+        # In single_carry matches, reinforce core kill/burst items for non-tanks
+        if threat_pattern == "single_carry" and in_core and role_key != "tank":
             score += 4.0
             if carry_names and not any("单核" in r for r in reasons):
                 reasons.append(f"敌方单核 {carry_names[0]}，优先核心装提速秒杀/切后排")
 
-        # ---- Enemy counter scoring (strictly gated by multi-threat axes) ----
+        # ---- Last-Death Damage Recap Feedback ----
+        if last_death.available and iid in death_counter_set:
+            # Tanks & solo-frontline fighters adapt immediately; carries adapt once 1st core is done or in multi_carry/repeated deaths
+            if role_key == "tank" or role_submode == "fighter_frontline":
+                death_boost = 22.0
+            elif first_core_done or allow_defense_counters or effective_self.deaths >= 2:
+                death_boost = 18.0 if allow_defense_counters else 14.0
+            else:
+                death_boost = 7.0
+            score += death_boost
+            if last_death.dominant_type == "magic":
+                reasons.insert(0, f"针对上次阵亡高魔法伤害（{round(last_death.magic_share * 100)}%）补魔抗/护盾保命")
+            elif last_death.dominant_type == "physical":
+                reasons.insert(0, f"针对上次阵亡高物理伤害（{round(last_death.physical_share * 100)}%）补护甲/减伤保命")
+            elif last_death.dominant_type == "true":
+                reasons.insert(0, f"针对上次阵亡高真实伤害（{round(last_death.true_share * 100)}%）撑血量/护盾硬抗")
+            else:
+                reasons.insert(0, "针对上次阵亡物法混合集火提升双抗/容错")
+            if not in_core and role == "核心":
+                role = "保命" if role_key in ("mage", "marksman", "assassin") else "针对"
+
+        # ---- Enemy counter scoring ----
         if enemy_infs:
-            # Anti-heal complete items: only jump ahead when >=2 healers and not covered by ally AoE
+            # Anti-heal complete items
             if "anti_heal" in rtags:
                 if multi_heal and not self_has_anti_heal:
                     ah_bonus = 36.0 + min(16.0, heal_pressure * 8.0)
@@ -1237,7 +1903,7 @@ def recommend_build(
                 else:
                     score -= 10.0
 
-            # Anti-shield (Serpent's Fang): only when >=2 shielders
+            # Anti-shield (Serpent's Fang)
             if "anti_shield" in rtags:
                 if multi_shield:
                     t = _format_targets(shield_targets)
@@ -1248,13 +1914,11 @@ def recommend_build(
                 else:
                     score -= 12.0
 
-            # Percentage Armor Penetration:
-            # Early jump (<2 core items) only when >=2 enemies actually stack Armor
-            # (or multi_carry + >=2 tanks); otherwise prioritize finishing 2 core items first.
+            # Percentage Armor Penetration
             if "armor_pen_pct" in rtags and active_family == "ad":
                 pen_need = tank_pressure + armor_stackers * 0.65 + (0.65 if ally_ad_share >= 0.72 else 0.0)
                 early_pen_trigger = armor_stackers >= 2 or (allow_defense_counters and multi_tank and armor_stackers >= 1)
-                if early_pen_trigger or (late_core_ready and pen_need >= 0.95):
+                if early_pen_trigger or ((late_core_ready or (role_key == "marksman" and first_core_done and armor_stackers >= 1)) and pen_need >= 0.95):
                     t = _format_targets(tank_targets)
                     targets.extend(t)
                     boost = 34.0 if early_pen_trigger else 22.0
@@ -1266,13 +1930,11 @@ def recommend_build(
                     if not in_core:
                         role = "针对"
 
-            # Percentage Magic Penetration:
-            # Early jump (<2 core items) only when >=2 enemies actually stack MR
-            # (or multi_carry + >=2 tanks with MR); don't derail 2nd core vs armor tanks or single carry.
+            # Percentage Magic Penetration
             if "magic_pen_pct" in rtags and active_family == "ap":
                 mpen_need = tank_pressure + mr_stackers * 0.75 + (0.75 if ally_ap_share >= 0.72 else 0.0)
                 early_mpen_trigger = mr_stackers >= 2 or (allow_defense_counters and multi_tank and mr_stackers >= 1)
-                if early_mpen_trigger or (late_core_ready and mpen_need >= 0.95):
+                if early_mpen_trigger or ((late_core_ready or (role_key in ("mage", "assassin") and first_core_done and mr_stackers >= 1)) and mpen_need >= 0.95):
                     t = _format_targets(tank_targets)
                     targets.extend(t)
                     boost = 34.0 if early_mpen_trigger else 22.0
@@ -1284,7 +1946,7 @@ def recommend_build(
                     if not in_core:
                         role = "针对"
 
-            # Anti-HP / %HP shred: early jump only in multi_carry vs >=2 tanks, or after 2 core items
+            # Anti-HP / %HP shred
             if "anti_hp" in rtags and ((allow_defense_counters and multi_tank) or (late_core_ready and tank_pressure >= 1.1)):
                 t = _format_targets(tank_targets)
                 targets.extend(t)
@@ -1293,56 +1955,66 @@ def recommend_build(
                 if not in_core:
                     role = "针对"
 
-            # Anti-Crit (Randuin's Omen): ONLY jumps ahead when >=2 crit threats!
+            # Anti-Crit (Randuin's Omen)
             if "anti_crit" in rtags:
-                if allow_defense_counters and multi_crit:
+                if (allow_defense_counters and multi_crit) or (role_key == "tank" and crit_pressure >= 1.45):
                     t = _format_targets(crit_targets)
                     targets.extend(t)
-                    score += 42.0 + min(16.0, crit_pressure * 8.0)
-                    reasons.append(f"敌方多暴击核（{'/'.join(t)}），单靠先杀难以处理，兰顿直降暴伤")
+                    score += (42.0 if multi_crit else 24.0) + min(16.0, crit_pressure * 8.0)
+                    reasons.append(f"敌方暴击核心威胁高（{'/'.join(t)}），兰顿直降暴伤")
                     role = "针对"
                 else:
                     score -= 10.0
 
-            # Anti-Attack Speed (Frozen Heart / Thornmail): ONLY jumps ahead when >=2 AS threats
-            if "anti_as" in rtags and allow_defense_counters and multi_as:
+            # Anti-Attack Speed (Frozen Heart / Thornmail)
+            if "anti_as" in rtags and ((allow_defense_counters and multi_as) or (role_key == "tank" and as_pressure >= 1.45)):
                 t = _format_targets(as_targets)
                 targets.extend(t)
                 score += 24.0 + min(12.0, as_pressure * 6.0)
-                reasons.append(f"压制敌方多攻速核（{'/'.join(t)}）持续输出")
+                reasons.append(f"压制敌方攻速核（{'/'.join(t)}）持续普攻与真伤触发频率")
                 role = "针对"
 
-            # Armor defense: full jump in multi_carry AD; mild tie-breaker for tanks otherwise
+            # Armor defense
             if "armor_def" in rtags:
                 if allow_defense_counters and multi_ad:
                     score += 22.0 + (enemy_ad_share - 0.60) * 32.0
                     if not any("物理" in r or "暴击" in r for r in reasons):
                         reasons.append(f"敌方多物理核（物理占比 {round(enemy_ad_share * 100)}%），护甲收益高")
-                elif active_style == "tank" and enemy_ad_share >= 0.65:
-                    score += 8.0
+                elif role_key == "tank" and enemy_ad_share >= 0.62:
+                    score += 14.0
+                    if not any("物理" in r for r in reasons):
+                        reasons.append(f"敌方偏物理（{round(enemy_ad_share * 100)}%），提升前排物理抗伤")
                 elif enemy_ad_share <= 0.28 and "mr_def" not in rtags:
                     score -= 18.0
+                # Discount pure single-stat armor when enemy has heavy true damage without HP backing
+                if true_dmg_pressure >= 1.2 and "hp_stack" not in rtags and "anti_as" not in rtags and role_key == "tank":
+                    score -= 5.0
 
-            # Magic resist defense: full jump in multi_carry AP; mild tie-breaker for tanks otherwise
+            # Magic resist defense
             if "mr_def" in rtags:
                 if allow_defense_counters and multi_ap:
                     score += 24.0 + (enemy_ap_share - 0.60) * 34.0
-                    if not any("法伤" in r or "魔抗" in r or "爆发" in r for r in reasons):
+                    if not any("法伤" in r or "魔抗" in r or "爆发" in r or "魔法" in r for r in reasons):
                         reasons.append(f"敌方多 AP 核（法伤占比 {round(enemy_ap_share * 100)}%），魔抗收益高")
-                elif active_style == "tank" and enemy_ap_share >= 0.65:
-                    score += 8.0
+                elif role_key == "tank" and enemy_ap_share >= 0.62:
+                    score += 14.0
+                    if not any("法伤" in r or "魔抗" in r for r in reasons):
+                        reasons.append(f"敌方偏法伤（{round(enemy_ap_share * 100)}%），提升前排魔法抗伤")
                 elif enemy_ap_share <= 0.28 and "armor_def" not in rtags:
                     score -= 18.0
 
-            # Burst mitigation / Stasis / Spellshield / QSS / Anti-poke:
-            # only overtake core builds when facing dual/multi threats (or late-game 4th+ item)
-            if "stasis" in rtags and ((allow_defense_counters and (multi_ad_burst or multi_burst)) or (late_core_ready and ad_burst_pressure >= 1.0)):
-                t = _format_targets(ad_burst_targets or ap_burst_targets)
+            # Stasis (Zhonya's Hourglass)
+            if "stasis" in rtags and (
+                (allow_defense_counters and (multi_ad_burst or multi_burst or multi_knockup_cc))
+                or (late_core_ready and (ad_burst_pressure >= 1.0 or knockup_cc_pressure >= 1.3))
+            ):
+                t = _format_targets(ad_burst_targets or knockup_targets or ap_burst_targets)
                 targets.extend(t)
-                score += (26.0 if allow_defense_counters else 14.0) + min(12.0, burst_pressure * 5.0)
-                reasons.append(f"规避敌方多爆发（{'/'.join(t) or '高爆发阵容'}）进场秒杀")
+                score += (25.0 if allow_defense_counters else 14.0) + min(12.0, max(burst_pressure, knockup_cc_pressure) * 5.0)
+                reasons.append(f"金身规避敌方强开击飞/高爆发（{'/'.join(t) or '高爆发阵容'}）进场秒杀")
                 role = "保命"
 
+            # Burst mitigation (Sterak's / Maw / Death's Dance / Shieldbow)
             if "burst_mitigation" in rtags and "stasis" not in rtags:
                 relevant_multi = (
                     multi_ap_burst
@@ -1357,52 +2029,77 @@ def recommend_build(
                     )
                     targets.extend(t)
                     score += 22.0 + min(12.0, burst_pressure * 5.0)
-                    if not any("爆发" in r or "秒杀" in r for r in reasons):
+                    if not any("爆发" in r or "秒杀" in r or "上次阵亡" in r for r in reasons):
                         reasons.append(f"应对敌方双/多爆发核（{'/'.join(t) or '高爆发'}），防止进场融化")
                     if not in_core:
                         role = "保命"
 
-            if "spellshield" in rtags and allow_defense_counters and (multi_cc or multi_poke):
-                t = _format_targets(cc_targets or poke_targets)
+            # Spellshield (Edge of Night / Banshee's Veil): ALSO counters Knockup initiation!
+            if "spellshield" in rtags and (
+                (allow_defense_counters and (multi_cc or multi_poke or multi_knockup_cc))
+                or (role_key in ("assassin", "mage") and first_core_done and (knockup_cc_pressure >= 1.25 or cc_pressure >= 1.5))
+            ):
+                t = _format_targets(knockup_targets or cc_targets or poke_targets)
                 targets.extend(t)
-                score += 22.0 + min(10.0, max(cc_pressure, poke_pressure) * 5.0)
-                reasons.append(f"法术护盾抵挡敌方多先手控/消耗（{'/'.join(t)}）")
+                score += (23.0 if allow_defense_counters else 14.0) + min(10.0, max(cc_pressure, poke_pressure) * 5.0)
+                if multi_knockup_cc:
+                    reasons.append(f"法术护盾可提前抵挡击飞/先手开团技能（{'/'.join(t)}）")
+                else:
+                    reasons.append(f"法术护盾抵挡敌方关键先手控/消耗（{'/'.join(t)}）")
                 role = "保命"
 
-            if "qss" in rtags and allow_defense_counters and multi_cc and (cc_pressure >= 1.6 or len(pick_cc_targets) >= 2):
-                t = _format_targets(pick_cc_targets or cc_targets)
-                targets.extend(t)
-                score += 24.0 + min(12.0, cc_pressure * 5.0)
-                reasons.append(f"主动解控应对敌方多硬控点杀（{'/'.join(t)}）")
-                role = "保命"
+            # QSS complete item (Mercurial Scimitar / Mikael's)
+            if "qss" in rtags:
+                if iid == "3222" and role_key == "enchanter" and multi_tenacity_cc and tenacity_cc_pressure >= 1.3:
+                    t = _format_targets(pick_cc_targets or tenacity_cc_targets)
+                    targets.extend(t)
+                    score += 22.0
+                    reasons.append(f"坩埚帮核心队友秒解非击飞硬控（{'/'.join(t)}）")
+                    role = "针对"
+                elif iid == "3139" and qss_role_eligible and qss_cc_triggered:
+                    t = _format_targets(suppression_targets or pick_cc_targets or tenacity_cc_targets)
+                    targets.extend(t)
+                    score += (26.0 if suppression_count >= 1 else 20.0) + min(10.0, tenacity_cc_pressure * 4.0)
+                    if "3140" in owned_ids:
+                        score += 8.0
+                    reasons.append(
+                        f"水银解控应对敌方压制大招（{'/'.join(t)}）"
+                        if suppression_count >= 1
+                        else f"主动解控应对敌方多非击飞点控（{'/'.join(t)}）"
+                    )
+                    role = "保命"
+                else:
+                    score -= 18.0
 
-            if "tenacity" in rtags and allow_defense_counters and multi_cc and cc_pressure >= 1.4:
-                score += 12.0
+            # Tenacity items (Sterak's / Wit's End / Protoplasm): only value real tenacity-reducible CC!
+            if (
+                "tenacity" in rtags
+                and "qss" not in rtags
+                and multi_tenacity_cc
+                and tenacity_cc_pressure >= 1.25
+                and (allow_defense_counters or role_key in ("fighter", "tank"))
+            ):
+                score += 13.0
                 if not any("控" in r or "韧性" in r for r in reasons):
-                    reasons.append("敌方多段控制链，韧性收益明显")
+                    reasons.append("敌方多段可减免硬控，韧性显著缩短受控时间")
 
-            if "anti_poke_sustain" in rtags and allow_defense_counters and multi_poke:
+            # Anti-poke sustain
+            if "anti_poke_sustain" in rtags and (
+                (allow_defense_counters and multi_poke)
+                or (role_key in ("tank", "fighter") and poke_pressure >= 1.15)
+            ):
                 t = _format_targets(poke_targets)
                 targets.extend(t)
-                score += 22.0 + min(12.0, poke_pressure * 6.0)
-                reasons.append(f"对抗敌方多远程消耗（{'/'.join(t)}），维持团战血线")
-                if not in_core:
+                score += (22.0 if (allow_defense_counters and multi_poke) else 12.0) + min(10.0, poke_pressure * 5.0)
+                if not any("消耗" in r or "续航" in r or "回满血" in r for r in reasons):
+                    reasons.append(f"对抗敌方远程消耗（{'/'.join(t) or 'Poke 阵容'}），维持团战血线")
+                if not in_core and role == "核心":
                     role = "针对"
 
         # ---- Ally synergy & redundancy ----
-        if "ap_team_amp" in rtags and ally_ap_share >= 0.60 and enemy_ap_share >= 0.40 and (allow_defense_counters or active_style == "tank"):
+        if "ap_team_amp" in rtags and ally_ap_share >= 0.60 and enemy_ap_share >= 0.40 and (allow_defense_counters or role_key == "tank"):
             score += 14.0
             reasons.append(f"己方 AP 占比 {round(ally_ap_share * 100)}%，深渊增伤放大全队输出")
-
-        if (
-            other_ally_frontlines == 0
-            and len(ally_infs) >= 2
-            and active_style in ("ad_bruiser", "ap_dps")
-            and (rtags & {"burst_mitigation", "armor_def", "mr_def", "hp_stack", "anti_poke_sustain"})
-        ):
-            score += 8.0
-            if not any("前排" in r or "容错" in r for r in reasons):
-                reasons.append("己方缺前排，半肉属性提升团战站场能力")
 
         if rule.team_aura and rule.team_aura in ally_auras:
             score -= 30.0
@@ -1429,7 +2126,7 @@ def recommend_build(
             reasons.append("联动技能急速海克斯")
 
         if not reasons:
-            reasons.append(f"契合当前 {STYLE_LABELS.get(active_style, active_style)}")
+            reasons.append(f"契合当前 {role_label}（{STYLE_LABELS.get(active_style, active_style)}）")
 
         dedup_reasons = tuple(dict.fromkeys(reasons))[:2]
         dedup_targets = tuple(dict.fromkeys(targets))[:2]
@@ -1463,6 +2160,15 @@ def recommend_build(
 
     # ------------------------------------------------- Stage 4D: Build alerts
     alerts: list[BuildAlert] = []
+    if last_death.available and last_death.recommended_focus:
+        alerts.append(
+            BuildAlert(
+                level="warn",
+                title="上次阵亡伤害复盘",
+                detail=last_death.recommended_focus,
+            )
+        )
+
     if threat_pattern == "single_carry" and active_carries:
         solo = active_carries[0]
         alerts.append(
@@ -1485,6 +2191,24 @@ def recommend_build(
     for enemy in enemy_infs:
         if enemy.off_meta and enemy.off_meta_note:
             alerts.append(BuildAlert(level="warn", title="注意敌方非常规路线", detail=enemy.off_meta_note))
+
+    if enemy_infs and multi_knockup_cc and predominantly_knockup and role_key in ("marksman", "assassin", "mage", "fighter"):
+        k_names = "、".join(_format_targets(knockup_targets))
+        alerts.append(
+            BuildAlert(
+                level="tip",
+                title="敌方控制以击飞为主（水银/韧性无效）",
+                detail=f"敌方 {k_names} 为击飞/位移控制，水银无法解除且韧性不减时长，建议靠夜之锋刃/女妖护盾、金身或血手护盾应对。",
+            )
+        )
+    elif enemy_infs and self_has_cleanse and multi_tenacity_cc and suppression_count == 0 and role_key == "marksman":
+        alerts.append(
+            BuildAlert(
+                level="info",
+                title="已携带召唤师技能「净化」",
+                detail="敌方无压制大招，净化即可覆盖常规硬控，无需再花 1300G 出水银饰带拖慢输出。",
+            )
+        )
 
     if enemy_infs and multi_heal and ally_anti_heal_carriers and not self_has_anti_heal:
         carriers = "、".join(ally_anti_heal_carriers[:2])
@@ -1546,7 +2270,7 @@ def recommend_build(
         "选人阶段敌方未公开，当前基于自己与己方阵容给核心路线参考；进入对局后将随敌方实装动态更新。"
         if stage == "champ_select" and not enemy_infs
         else (
-            "对局推荐仅基于客户端已公开的双方阵容与装备状态：默认优先核心装，单核优先先杀/切后排，双核压制时推荐针对装。"
+            "已结合英雄+实时出装动态判定职位、控制类型（击飞/压制/常规控）与上次死亡伤害占比推荐。"
             if stage == "in_game"
             else "当前未在对局或选人中，以下展示该英雄核心出装建议。"
         )
@@ -1557,6 +2281,8 @@ def recommend_build(
         champion_name=champ_name,
         stage=stage,
         current_gold=round(effective_gold, 1),
+        detected_role=role_key,
+        detected_role_label=role_label,
         detected_style=self_inf.detected_style,
         detected_style_label=STYLE_LABELS.get(self_inf.detected_style, self_inf.detected_style),
         style_locked=style_locked,
@@ -1567,8 +2293,9 @@ def recommend_build(
         boots_owned=boots_owned,
         quick_components=tuple(quick_components),
         next_items=tuple(selected_next),
-        alerts=tuple(alerts[:4]),
+        alerts=tuple(alerts[:5]),
         context=context,
+        last_death=last_death if last_death.available else None,
         selected_augments=tuple(str(a) for a in selected_augments if str(a).strip()),
         note=note,
     )

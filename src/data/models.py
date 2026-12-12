@@ -325,6 +325,37 @@ class TeamSnapshot:
 
 
 @dataclass(frozen=True)
+class DeathEventSummary:
+    event_id: int = 0
+    event_time: float = 0.0
+    killer_name: str = ""
+    killer_champion_id: int = 0
+    killer_champion_name: str = ""
+    assister_names: tuple[str, ...] = ()
+    assister_champion_ids: tuple[int, ...] = ()
+    assister_champion_names: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DeathDamageProfile:
+    available: bool = False
+    source: str = "none"  # ocr_left_panel | hybrid | event_attribution | none
+    event_time: float = 0.0
+    physical_share: float = 0.0
+    magic_share: float = 0.0
+    true_share: float = 0.0
+    total_damage: int = 0
+    cc_duration: float = 0.0
+    dominant_type: str = ""  # physical | magic | true | mixed
+    dominant_label: str = ""
+    killer_champion_name: str = ""
+    assister_champion_names: tuple[str, ...] = ()
+    recommended_focus: str = ""
+    recommended_item_names: tuple[str, ...] = ()
+    confidence: float = 0.0
+
+
+@dataclass(frozen=True)
 class LiveGameSnapshot:
     available: bool = False
     in_game: bool = False
@@ -337,6 +368,8 @@ class LiveGameSnapshot:
     self_player: PlayerSnapshot | None = None
     my_team: TeamSnapshot = field(default_factory=lambda: TeamSnapshot(team_id="ALLY", is_enemy=False))
     enemy_team: TeamSnapshot = field(default_factory=lambda: TeamSnapshot(team_id="ENEMY", is_enemy=True))
+    last_death_event: DeathEventSummary | None = None
+    death_recap_ocr: DeathDamageProfile | None = None
     updated_at: float = 0.0
     stale: bool = False
     error: str = ""
@@ -413,6 +446,8 @@ class BuildRecommendation:
     champion_name: str
     stage: str
     current_gold: float = 0.0
+    detected_role: str = ""
+    detected_role_label: str = ""
     detected_style: str = ""
     detected_style_label: str = ""
     style_locked: bool = False
@@ -425,6 +460,7 @@ class BuildRecommendation:
     next_items: tuple[RecommendedItem, ...] = ()
     alerts: tuple[BuildAlert, ...] = ()
     context: MatchupContext = field(default_factory=MatchupContext)
+    last_death: DeathDamageProfile | None = None
     selected_augments: tuple[str, ...] = ()
     note: str = ""
 

@@ -377,3 +377,58 @@ def test_self_identification_handles_tag_mismatch_red_side_and_champion_fallback
     assert snap_fallback.self_player.champion_id == 157
     assert snap_fallback.my_team.team_id == "CHAOS"
 
+
+def test_parse_live_game_extracts_latest_self_death_event(matcher: StatsMatcher) -> None:
+    def exact_lookup(name: str):
+        champ = matcher.champion_matcher.by_exact(name)
+        return (champ.id, champ.name) if champ else None
+
+    payload = _sample_allgamedata()
+    payload["allPlayers"].append(
+        {
+            "championName": "卡牌大师",
+            "rawChampionName": "Character_TwistedFate_Name",
+            "riotId": "Enemy2#CN1",
+            "summonerName": "Enemy2",
+            "team": "CHAOS",
+            "level": 10,
+            "scores": {"kills": 4, "deaths": 2, "assists": 7},
+            "items": [{"itemID": 3118, "displayName": "残疫", "price": 2700, "slot": 0}],
+        }
+    )
+    payload["events"] = {
+        "Events": [
+            {
+                "EventID": 1,
+                "EventName": "ChampionKill",
+                "EventTime": 120.5,
+                "KillerName": "Enemy2",
+                "VictimName": "DemoPlayer",
+                "Assisters": [],
+            },
+            {
+                "EventID": 4,
+                "EventName": "ChampionKill",
+                "EventTime": 260.0,
+                "KillerName": "DemoPlayer#CN1",
+                "VictimName": "Enemy1#CN1",
+                "Assisters": ["Ally1#CN1"],
+            },
+            {
+                "EventID": 7,
+                "EventName": "ChampionKill",
+                "EventTime": 385.4,
+                "KillerName": "Enemy1",
+                "VictimName": "DemoPlayer",
+                "Assisters": ["Enemy2#CN1"],
+            },
+        ]
+    }
+    snap = parse_live_game(payload, champion_lookup=exact_lookup)
+    assert snap.last_death_event is not None
+    assert snap.last_death_event.event_id == 7
+    assert snap.last_death_event.event_time == 385.4
+    assert snap.last_death_event.killer_champion_name == "安妮"
+    assert len(snap.last_death_event.assister_names) == 1
+
+

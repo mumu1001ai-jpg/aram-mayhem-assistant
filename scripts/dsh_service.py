@@ -34,7 +34,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -59,6 +59,8 @@ from src.data.models import (
     ChampionBuild,
     ChampionSummary,
     DatasetMeta,
+    DeathDamageProfile,
+    DeathEventSummary,
     ItemRef,
     ItemSnapshot,
     LiveGameSnapshot,
@@ -74,7 +76,7 @@ from src.lcu.live_client import LiveClientReader, champ_select_live_snapshot
 
 log = logging.getLogger("aram-dsh-service")
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 IN_GAME_PHASES = {"GameStart", "InProgress", "Reconnect"}
 _IDLE_PHASES = {"None", "Lobby", "Matchmaking", "EndOfGame", "WaitingForStats"}
 
@@ -282,6 +284,43 @@ def _team_snapshot_json(team: TeamSnapshot) -> dict[str, Any]:
     }
 
 
+def _death_event_json(event: DeathEventSummary | None) -> dict[str, Any] | None:
+    if event is None:
+        return None
+    return {
+        "event_id": event.event_id,
+        "event_time": round(event.event_time, 1),
+        "killer_name": event.killer_name,
+        "killer_champion_id": event.killer_champion_id,
+        "killer_champion_name": event.killer_champion_name,
+        "assister_names": list(event.assister_names),
+        "assister_champion_ids": list(event.assister_champion_ids),
+        "assister_champion_names": list(event.assister_champion_names),
+    }
+
+
+def _death_profile_json(profile: DeathDamageProfile | None) -> dict[str, Any] | None:
+    if profile is None or not profile.available:
+        return None
+    return {
+        "available": profile.available,
+        "source": profile.source,
+        "event_time": round(profile.event_time, 1),
+        "physical_share": profile.physical_share,
+        "magic_share": profile.magic_share,
+        "true_share": profile.true_share,
+        "total_damage": profile.total_damage,
+        "cc_duration": profile.cc_duration,
+        "dominant_type": profile.dominant_type,
+        "dominant_label": profile.dominant_label,
+        "killer_champion_name": profile.killer_champion_name,
+        "assister_champion_names": list(profile.assister_champion_names),
+        "recommended_focus": profile.recommended_focus,
+        "recommended_item_names": list(profile.recommended_item_names),
+        "confidence": profile.confidence,
+    }
+
+
 def _live_snapshot_json(snapshot: LiveGameSnapshot) -> dict[str, Any]:
     stats = snapshot.active_stats
     return {
@@ -296,6 +335,8 @@ def _live_snapshot_json(snapshot: LiveGameSnapshot) -> dict[str, Any]:
         "self_player": None if snapshot.self_player is None else _player_snapshot_json(snapshot.self_player),
         "my_team": _team_snapshot_json(snapshot.my_team),
         "enemy_team": _team_snapshot_json(snapshot.enemy_team),
+        "last_death_event": _death_event_json(snapshot.last_death_event),
+        "death_recap_ocr": _death_profile_json(snapshot.death_recap_ocr),
         "updated_at": snapshot.updated_at,
         "stale": snapshot.stale,
         "error": snapshot.error,
@@ -328,6 +369,8 @@ def _build_recommendation_json(rec: BuildRecommendation | None) -> dict[str, Any
         "champion_name": rec.champion_name,
         "stage": rec.stage,
         "current_gold": rec.current_gold,
+        "detected_role": rec.detected_role,
+        "detected_role_label": rec.detected_role_label,
         "detected_style": rec.detected_style,
         "detected_style_label": rec.detected_style_label,
         "style_locked": rec.style_locked,
@@ -342,6 +385,7 @@ def _build_recommendation_json(rec: BuildRecommendation | None) -> dict[str, Any
             {"level": alert.level, "title": alert.title, "detail": alert.detail}
             for alert in rec.alerts
         ],
+        "last_death": _death_profile_json(rec.last_death),
         "selected_augments": list(rec.selected_augments),
         "note": rec.note,
         "context": {
@@ -435,6 +479,12 @@ class AramService:
         self._refresh_lock = threading.Lock()
         self._ocr = None
         self._last_scan: dict[str, Any] | None = None
+        self._death_recap_lock = threading.Lock()
+        self._death_recap_busy = False
+        self._death_recap_cache: DeathDamageProfile | None = None
+        self._death_recap_key: tuple[int, int] = (0, 0)
+        self._death_recap_tries = 0
+        self._death_recap_last_try = 0.0
 
     def _ensure_data(self) -> None:
         try:
@@ -618,7 +668,7 @@ class AramService:
                 if live_snap.self_player and live_snap.self_player.champion_id:
                     self._live_champion = live_snap.self_player.champion_id
                     self._live_champion_at = time.monotonic()
-                return live_snap
+                return self._attach_death_recap_ocr(live_snap)
             # During GameStart loading before port 2999 comes up, keep champ-select
             # team info visible instead of flashing an empty state.
             if phase == "GameStart" and state is not None:
@@ -636,6 +686,87 @@ class AramService:
             updated_at=time.time(),
             error="当前未在选人或对局中",
         )
+
+    def _attach_death_recap_ocr(self, snap: LiveGameSnapshot) -> LiveGameSnapshot:
+        """Attach cached Left-Screen Death Recap OCR shares and schedule non-blocking capture while dead."""
+
+        me = snap.self_player
+        if not snap.in_game or me is None or (me.deaths <= 0 and snap.last_death_event is None):
+            with self._death_recap_lock:
+                self._death_recap_cache = None
+                self._death_recap_key = (0, 0)
+                self._death_recap_tries = 0
+            return snap
+
+        death_key = (me.champion_id, max(me.deaths, 1 if snap.last_death_event else 0))
+        enemy_names = tuple(p.champion_name for p in snap.enemy_team.players if p.champion_name)
+        should_spawn = False
+
+        with self._death_recap_lock:
+            if death_key != self._death_recap_key:
+                self._death_recap_key = death_key
+                self._death_recap_cache = None
+                self._death_recap_tries = 0
+            cached = self._death_recap_cache
+            now_mono = time.monotonic()
+            if (
+                cached is None
+                and me.is_dead
+                and self.settings.settings.vision.enabled
+                and not self._death_recap_busy
+                and self._death_recap_tries < 3
+                and (now_mono - self._death_recap_last_try) >= 2.2
+            ):
+                self._death_recap_busy = True
+                self._death_recap_tries += 1
+                self._death_recap_last_try = now_mono
+                should_spawn = True
+
+        if should_spawn:
+            threading.Thread(
+                target=self._run_death_recap_ocr_worker,
+                args=(death_key, enemy_names),
+                name="death-recap-ocr",
+                daemon=True,
+            ).start()
+
+        return replace(snap, death_recap_ocr=cached) if cached is not None else snap
+
+    def _run_death_recap_ocr_worker(
+        self,
+        expected_key: tuple[int, int],
+        enemy_names: tuple[str, ...],
+    ) -> None:
+        acquired = self._scan_lock.acquire(blocking=False)
+        if not acquired:
+            with self._death_recap_lock:
+                self._death_recap_busy = False
+            return
+        capture = None
+        try:
+            from src.vision.capture import CaptureError, ScreenCapture
+            from src.vision.death_recap import capture_left_death_recap
+            from src.vision.ocr_engine import OCRError, RapidOCREngine
+
+            capture = ScreenCapture()
+            if self._ocr is None:
+                self._ocr = RapidOCREngine(min_confidence=self.settings.settings.vision.ocr_min_confidence)
+            profile = capture_left_death_recap(capture, self._ocr, enemy_names=enemy_names)
+            if profile.available:
+                with self._death_recap_lock:
+                    if self._death_recap_key == expected_key:
+                        self._death_recap_cache = profile
+                        self._live_build_cache.clear()
+        except (CaptureError, OCRError) as exc:
+            log.debug("Left death recap OCR skipped: %s", exc)
+        except Exception:
+            log.debug("Left death recap OCR failed", exc_info=True)
+        finally:
+            if capture is not None:
+                capture.close()
+            self._scan_lock.release()
+            with self._death_recap_lock:
+                self._death_recap_busy = False
 
     def _parse_augment_names(self, raw_augments: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
         if raw_augments is None:
@@ -698,6 +829,14 @@ class AramService:
                 for p in snap.enemy_team.players
             ),
             snap.enemy_team.hidden_count,
+            snap.last_death_event.event_id if snap.last_death_event else -1,
+            (
+                round(snap.death_recap_ocr.physical_share, 2),
+                round(snap.death_recap_ocr.magic_share, 2),
+                round(snap.death_recap_ocr.true_share, 2),
+            )
+            if (snap.death_recap_ocr and snap.death_recap_ocr.available)
+            else None,
             augment_names,
             style_key,
         )

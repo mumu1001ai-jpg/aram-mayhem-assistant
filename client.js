@@ -364,6 +364,53 @@ window.__ModuleLoader__.load({
           h('div', { style: { width: `${apPct}%`, background: '#5D87E6' } })))
     }
 
+    function LastDeathRecapBanner({ death }) {
+      if (!death || !death.available) return null
+      const pPct = Math.round(Math.max(0, Math.min(1, Number(death.physical_share) || 0)) * 100)
+      const mPct = Math.round(Math.max(0, Math.min(1, Number(death.magic_share) || 0)) * 100)
+      const rawTrue = Math.max(0, 100 - pPct - mPct)
+      const tPct = (Number(death.true_share) || 0) >= 0.04 ? rawTrue : 0
+      const adjM = tPct === 0 ? Math.max(0, 100 - pPct) : mPct
+      const srcLabel = (death.source === 'ocr_left_panel' || death.source === 'hybrid') ? '左侧面板 OCR' : '击杀事件归因'
+      const borderCol = death.dominant_type === 'magic'
+        ? 'rgba(93,135,230,.55)'
+        : death.dominant_type === 'physical'
+          ? 'rgba(217,119,54,.55)'
+          : 'rgba(180,190,210,.5)'
+      const bgCol = death.dominant_type === 'magic'
+        ? 'rgba(93,135,230,.09)'
+        : death.dominant_type === 'physical'
+          ? 'rgba(217,119,54,.09)'
+          : 'rgba(150,160,180,.09)'
+      return h('div', {
+        style: {
+          ...S.banner,
+          borderColor: borderCol,
+          background: bgCol,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 6,
+        },
+      },
+        h('div', { style: { ...S.row, justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 } },
+          h('div', { style: { ...S.row, gap: 6, flexWrap: 'wrap' } },
+            h('span', { style: { fontWeight: 700 } }, `上次死亡伤害：${death.dominant_label || '伤害复盘'}`),
+            h(Chip, { tone: death.dominant_type === 'magic' ? 'normal' : 'gold' }, srcLabel)),
+          h('span', { style: { fontSize: 11.5, fontVariantNumeric: 'tabular-nums' } },
+            h('span', { style: { color: '#D97736', fontWeight: 650 } }, `物理 ${pPct}%`),
+            h('span', { style: S.muted }, ' / '),
+            h('span', { style: { color: '#5D87E6', fontWeight: 650 } }, `魔法 ${adjM}%`),
+            tPct > 0 ? h('span', { style: S.muted }, ' / ') : null,
+            tPct > 0 ? h('span', { style: { fontWeight: 650 } }, `真伤 ${tPct}%`) : null)),
+        h('div', { style: { ...S.bar, height: 6, display: 'flex' } },
+          h('div', { style: { width: `${pPct}%`, background: '#D97736' } }),
+          h('div', { style: { width: `${adjM}%`, background: '#5D87E6' } }),
+          tPct > 0 ? h('div', { style: { width: `${tPct}%`, background: '#D6DCE8' } }) : null),
+        death.recommended_focus
+          ? h('div', { style: { fontSize: 12, fontWeight: 600 } }, death.recommended_focus)
+          : null)
+    }
+
     function LiveBuildPanel({ recommendation, styleOverride, onStyleChange, selectedAugs, onClearAugs }) {
       if (!recommendation) return null
       const r = recommendation
@@ -384,6 +431,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { ...S.row, justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 } },
           h('div', { style: { ...S.row, gap: 7, flexWrap: 'wrap' } },
             h('span', { style: { fontSize: 14, fontWeight: 700 } }, '对局动态出装建议'),
+            r.detected_role_label ? h(Chip, { tone: 'green' }, r.detected_role_label) : null,
             h(Chip, { tone: 'gold' }, r.recommended_route_label || r.detected_style_label || '常规'),
             r.style_locked ? h(Chip, null, '路线已成型') : null,
             r.current_gold > 0 ? h(Chip, { tone: 'green' }, `当前 ${Math.floor(r.current_gold).toLocaleString('en-US')}G`) : null),
@@ -399,6 +447,8 @@ window.__ModuleLoader__.load({
             }, styleOptions.map(([val, text]) => h('option', { key: val || 'auto', value: val }, text))))),
 
         r.route_reason ? h('div', { style: { fontSize: 12.5 } }, r.route_reason) : null,
+
+        r.last_death?.available ? h(LastDeathRecapBanner, { death: r.last_death }) : null,
 
         ctx.threat_pattern_label
           ? h('div', {
@@ -436,7 +486,9 @@ window.__ModuleLoader__.load({
 
         r.alerts?.length
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5 } },
-              r.alerts.map((alert, idx) => h('div', {
+              r.alerts
+                .filter(alert => !(r.last_death?.available && alert.title === '上次阵亡伤害复盘'))
+                .map((alert, idx) => h('div', {
                 key: idx,
                 style: {
                   ...S.banner,

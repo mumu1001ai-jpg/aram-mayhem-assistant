@@ -22,6 +22,15 @@ STYLE_LABELS: dict[str, str] = {
     "enchanter": "软辅增益流",
 }
 
+ROLE_LABELS: dict[str, str] = {
+    "mage": "法师",
+    "marksman": "射手",
+    "assassin": "刺客",
+    "fighter": "战士",
+    "tank": "坦克",
+    "enchanter": "软辅",
+}
+
 STYLE_DAMAGE_FAMILY: dict[str, str] = {
     "ad_crit": "ad",
     "ad_onhit": "ad",
@@ -78,15 +87,20 @@ class ChampionProfile:
     ap_ratio: float = 0.5
     default_style: str = "ap_burst"
     allowed_styles: tuple[str, ...] = ("ap_burst",)
+    base_role: str = "mage"  # mage | marksman | assassin | fighter | tank | enchanter
     tankiness: float = 0.0
     heal_score: float = 0.0
     shield_score: float = 0.0
     crit_score: float = 0.0
     as_score: float = 0.0
     cc_score: float = 0.0
+    knockup_ratio: float = 0.0  # Fraction of CC that is airborne/displacement (immune to QSS & Tenacity)
+    has_suppression: bool = False  # True only for QSS-cleansable suppressions (Malzahar/Warwick/Skarner)
+    true_dmg_score: float = 0.0
     burst_score: float = 0.0
     poke_score: float = 0.0
     frontline: bool = False
+    is_melee: bool = False
     aoe_anti_heal: bool = False
     is_hybrid: bool = False
 
@@ -221,7 +235,8 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         _rule(
             "3140",
             tags=("qss", "mr_def", "component_counter"),
-            fit_styles=("ad_crit", "ad_onhit", "ad_lethality", "ad_bruiser"),
+            # Fighters (ad_bruiser) and tanks do NOT buy QSS; rely on Tenacity/Sterak's/tankiness instead.
+            fit_styles=("ad_crit", "ad_onhit", "ad_lethality"),
             is_component=True,
             upgrades_to=("3139",),
             role="小件",
@@ -421,7 +436,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         # ----------------------------------------------- Anti-HP / Anti-tank DPS
         _rule(
             "3153",
-            tags=("anti_hp", "anti_poke_sustain", "style_ad_onhit", "enemy_as_item", "enemy_heal_item"),
+            tags=("anti_hp", "anti_poke_sustain", "lifesteal_vamp", "style_ad_onhit", "enemy_as_item", "enemy_heal_item"),
             fit_styles=("ad_onhit", "ad_bruiser", "ad_crit"),
             role="针对",
             fallback_name="破败王者之刃",
@@ -445,7 +460,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "4633",
-            tags=("anti_hp", "anti_poke_sustain", "hp_stack", "style_ap", "enemy_heal_item"),
+            tags=("anti_hp", "anti_poke_sustain", "lifesteal_vamp", "hp_stack", "style_ap", "enemy_heal_item"),
             fit_styles=("ap_dps",),
             role="核心",
             fallback_name="裂隙制造者",
@@ -480,8 +495,8 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "2502",
-            tags=("armor_def", "anti_poke_sustain", "style_tank", "enemy_tank_item", "enemy_armor_item", "enemy_heal_item"),
-            fit_styles=("tank",),
+            tags=("armor_def", "anti_poke_sustain", "tank_sustain", "style_tank", "enemy_tank_item", "enemy_armor_item", "enemy_heal_item"),
+            fit_styles=("tank", "ad_bruiser"),
             role="核心",
             fallback_name="无终恨意",
             fallback_price=2800,
@@ -505,7 +520,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "6333",
-            tags=("armor_def", "burst_mitigation", "style_ad_bruiser", "enemy_armor_item"),
+            tags=("armor_def", "burst_mitigation", "lifesteal_vamp", "fighter_mitigation", "style_ad_bruiser", "enemy_armor_item"),
             fit_styles=("ad_bruiser", "ad_lethality"),
             role="保命",
             fallback_name="死亡之舞",
@@ -538,8 +553,8 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "3065",
-            tags=("mr_def", "anti_poke_sustain", "heal_shield_amp", "style_tank", "enemy_tank_item", "enemy_mr_item", "enemy_heal_item"),
-            fit_styles=("tank", "ad_bruiser"),
+            tags=("mr_def", "anti_poke_sustain", "tank_sustain", "fighter_mitigation", "heal_shield_amp", "style_tank", "enemy_tank_item", "enemy_mr_item", "enemy_heal_item"),
+            fit_styles=("tank", "ad_bruiser", "ap_dps"),
             role="针对",
             fallback_name="振奋盔甲",
             fallback_price=2700,
@@ -572,7 +587,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "3156",
-            tags=("mr_def", "burst_mitigation", "anti_burst_shield", "style_ad_bruiser", "enemy_mr_item", "enemy_shield_item"),
+            tags=("mr_def", "burst_mitigation", "anti_burst_shield", "lifesteal_vamp", "fighter_mitigation", "style_ad_bruiser", "enemy_mr_item", "enemy_shield_item"),
             fit_styles=("ad_bruiser", "ad_lethality", "ad_crit", "ad_onhit"),
             exclusive_group="lifeline",
             role="保命",
@@ -609,14 +624,15 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         _rule(
             "3139",
             tags=("qss", "mr_def", "anti_poke_sustain", "style_ad_crit", "enemy_mr_item"),
-            fit_styles=("ad_crit", "ad_onhit", "ad_lethality", "ad_bruiser"),
+            # Strictly squishy AD carries / assassins (when suppression forces QSS), never bruisers/tanks.
+            fit_styles=("ad_crit", "ad_onhit", "ad_lethality"),
             role="保命",
             fallback_name="水银弯刀",
             fallback_price=3200,
         ),
         _rule(
             "3053",
-            tags=("tenacity", "burst_mitigation", "anti_burst_shield", "hp_stack", "style_ad_bruiser", "enemy_shield_item"),
+            tags=("tenacity", "burst_mitigation", "anti_burst_shield", "fighter_mitigation", "hp_stack", "style_ad_bruiser", "enemy_shield_item"),
             fit_styles=("ad_bruiser",),
             exclusive_group="lifeline",
             role="保命",
@@ -634,7 +650,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "3083",
-            tags=("anti_poke_sustain", "hp_stack", "style_tank", "enemy_tank_item", "enemy_heal_item"),
+            tags=("anti_poke_sustain", "tank_sustain", "hp_stack", "style_tank", "enemy_tank_item", "enemy_heal_item"),
             fit_styles=("tank",),
             role="针对",
             fallback_name="狂徒铠甲",
@@ -666,7 +682,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "3072",
-            tags=("anti_poke_sustain", "burst_mitigation", "style_ad_crit", "enemy_heal_item"),
+            tags=("anti_poke_sustain", "lifesteal_vamp", "burst_mitigation", "style_ad_crit", "enemy_heal_item"),
             fit_styles=("ad_crit", "ad_onhit", "ad_lethality"),
             role="保命",
             fallback_name="饮血剑",
@@ -674,7 +690,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "6610",
-            tags=("anti_poke_sustain", "style_ad_bruiser", "enemy_heal_item"),
+            tags=("anti_poke_sustain", "lifesteal_vamp", "style_ad_bruiser", "enemy_heal_item"),
             fit_styles=("ad_bruiser",),
             role="核心",
             fallback_name="焚天",
@@ -682,7 +698,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "2517",
-            tags=("anti_poke_sustain", "tenacity", "style_ad_bruiser", "enemy_heal_item"),
+            tags=("anti_poke_sustain", "lifesteal_vamp", "tenacity", "style_ad_bruiser", "enemy_heal_item"),
             fit_styles=("ad_bruiser",),
             role="核心",
             fallback_name="无穷饥渴",
@@ -934,7 +950,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "3119",
-            tags=("style_tank", "hp_stack"),
+            tags=("style_tank", "tank_sustain", "hp_stack"),
             fit_styles=("tank",),
             exclusive_group="tear",
             role="核心",
@@ -943,7 +959,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "3121",
-            tags=("style_tank", "hp_stack", "enemy_shield_item"),
+            tags=("style_tank", "tank_sustain", "hp_stack", "enemy_shield_item"),
             fit_styles=("tank",),
             exclusive_group="tear",
             role="核心",
@@ -952,7 +968,7 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "3074",
-            tags=("style_ad_bruiser", "anti_poke_sustain", "enemy_heal_item"),
+            tags=("style_ad_bruiser", "anti_poke_sustain", "lifesteal_vamp", "enemy_heal_item"),
             fit_styles=("ad_bruiser",),
             exclusive_group="hydra",
             role="核心",
@@ -1046,11 +1062,35 @@ ITEM_RULES: dict[str, ItemRule] = dict(
         ),
         _rule(
             "123430",
-            tags=("style_ap", "crit_core"),
-            fit_styles=("ap_burst", "ap_dps"),
+            tags=("style_ap", "style_ad_crit", "crit_core"),
+            fit_styles=("ap_burst", "ap_dps", "ad_crit"),
             role="核心",
             fallback_name="毁坏仪式",
             fallback_price=3000,
+        ),
+        _rule(
+            "4646",
+            tags=("style_ap", "magic_pen_flat", "burst_kill", "mobility"),
+            fit_styles=("ap_burst",),
+            role="核心",
+            fallback_name="风暴狂涌",
+            fallback_price=2800,
+        ),
+        _rule(
+            "6699",
+            tags=("style_ad_lethality", "burst_kill", "slow_utility"),
+            fit_styles=("ad_lethality",),
+            role="核心",
+            fallback_name="电震涡流剑",
+            fallback_price=3000,
+        ),
+        _rule(
+            "3179",
+            tags=("style_ad_lethality", "aram_low_value"),
+            fit_styles=("ad_lethality",),
+            role="针对",
+            fallback_name="黯影阔剑",
+            fallback_price=2800,
         ),
     ]
 )
@@ -1318,6 +1358,237 @@ def infer_item_rule(item_id: str, item_ref: ItemRef | None = None) -> ItemRule:
     )
 
 
+_SUPPRESSION_ALIASES: frozenset[str] = frozenset({"malzahar", "warwick", "skarner"})
+
+# Fraction of a champion's hard CC that is Airborne / Knockup / Displacement
+# (immune to both QSS cleanse and Tenacity duration reduction).
+_KNOCKUP_RATIO_BY_ALIAS: dict[str, float] = {
+    "malphite": 1.0,
+    "yasuo": 1.0,
+    "wukong": 1.0,
+    "monkeyking": 1.0,
+    "reksai": 1.0,
+    "alistar": 0.95,
+    "yone": 0.95,
+    "vi": 0.95,
+    "leesin": 0.95,
+    "kalista": 0.95,
+    "blitzcrank": 0.90,
+    "zac": 0.90,
+    "gragas": 0.90,
+    "janna": 0.90,
+    "xinzhao": 0.90,
+    "jarvaniv": 0.90,
+    "aatrox": 0.90,
+    "velkoz": 0.90,
+    "azir": 0.90,
+    "taliyah": 0.90,
+    "chogath": 0.85,
+    "ornn": 0.85,
+    "ksante": 0.85,
+    "ambessa": 0.85,
+    "kayn": 0.85,
+    "redkayn": 0.85,
+    "shyvana": 0.85,
+    "tristana": 0.85,
+    "draven": 0.85,
+    "poppy": 0.80,
+    "sion": 0.80,
+    "sett": 0.80,
+    "jayce": 0.80,
+    "quinn": 0.80,
+    "rell": 0.75,
+    "riven": 0.75,
+    "vayne": 0.75,
+    "singed": 0.75,
+    "darius": 0.75,
+    "nautilus": 0.65,
+    "zyra": 0.65,
+    "nami": 0.65,
+    "thresh": 0.60,
+    "pyke": 0.55,
+    "qiyana": 0.55,
+    "braum": 0.45,
+    "lulu": 0.45,
+    "swain": 0.45,
+}
+
+_TRUE_DMG_BY_ALIAS: dict[str, float] = {
+    "vayne": 0.90,
+    "fiora": 0.90,
+    "camille": 0.85,
+    "gwen": 0.75,
+    "chogath": 0.75,
+    "velkoz": 0.70,
+    "darius": 0.65,
+    "sett": 0.65,
+    "masteryi": 0.65,
+    "olaf": 0.60,
+    "garen": 0.55,
+    "lillia": 0.50,
+    "pyke": 0.50,
+    "ahri": 0.45,
+    "smolder": 0.45,
+    "gangplank": 0.45,
+    "reksai": 0.45,
+    "belveth": 0.45,
+    "syndra": 0.35,
+    "zoe": 0.35,
+    "kogmaw": 0.35,
+    "yone": 0.30,
+    "twitch": 0.30,
+    "ambessa": 0.30,
+}
+
+_AP_ASSASSIN_ALIASES: frozenset[str] = frozenset(
+    {
+        "akali",
+        "fizz",
+        "ekko",
+        "kassadin",
+        "evelynn",
+        "leblanc",
+        "katarina",
+        "shaco",
+        "diana",
+        "sylas",
+        "nidalee",
+        "elise",
+    }
+)
+
+_AD_ASSASSIN_ALIASES: frozenset[str] = frozenset(
+    {
+        "zed",
+        "talon",
+        "qiyana",
+        "khazix",
+        "rengar",
+        "naafiri",
+        "pyke",
+        "nocturne",
+    }
+)
+
+_RANGED_MARKSMAN_ALIASES: frozenset[str] = frozenset(
+    {
+        "jinx",
+        "caitlyn",
+        "tristana",
+        "draven",
+        "aphelios",
+        "xayah",
+        "sivir",
+        "jhin",
+        "zeri",
+        "yunara",
+        "vayne",
+        "kalista",
+        "ashe",
+        "kindred",
+        "akshan",
+        "graves",
+        "corki",
+        "smolder",
+        "kaisa",
+        "kogmaw",
+        "varus",
+        "lucian",
+        "twitch",
+        "ezreal",
+        "missfortune",
+        "senna",
+        "quinn",
+    }
+)
+
+_MELEE_FIGHTER_ALIASES: frozenset[str] = frozenset(
+    {
+        "aatrox",
+        "warwick",
+        "briar",
+        "fiora",
+        "darius",
+        "illaoi",
+        "olaf",
+        "redkayn",
+        "kayn",
+        "trundle",
+        "viego",
+        "belveth",
+        "masteryi",
+        "gwen",
+        "volibear",
+        "mordekaiser",
+        "sett",
+        "riven",
+        "ambessa",
+        "vi",
+        "leesin",
+        "udyr",
+        "shyvana",
+        "nasus",
+        "jax",
+        "jarvaniv",
+        "yasuo",
+        "yone",
+        "tryndamere",
+        "nilah",
+        "gangplank",
+        "pantheon",
+        "irelia",
+        "camille",
+        "renekton",
+        "garen",
+        "wukong",
+        "monkeyking",
+        "xinzhao",
+        "reksai",
+        "yorick",
+        "kled",
+        "gnar",
+        "urgot",
+        "singed",
+        "rumble",
+    }
+)
+
+
+def _infer_prior_role_and_range(
+    alias_key: str,
+    default_style: str,
+    tags: set[str],
+    frontline: bool,
+) -> tuple[str, bool]:
+    """Return ``(base_role, is_melee)`` from champion alias, default style and Riot tags."""
+
+    if alias_key in _RANGED_MARKSMAN_ALIASES:
+        return "marksman", False
+    if alias_key in _AD_ASSASSIN_ALIASES or alias_key in _AP_ASSASSIN_ALIASES:
+        is_ranged_assassin = alias_key in {"leblanc", "nidalee", "elise"}
+        return "assassin", not is_ranged_assassin
+    if alias_key in _MELEE_FIGHTER_ALIASES:
+        return "fighter", True
+    if default_style == "enchanter":
+        return "enchanter", alias_key in {"taric", "rakan"}
+    if default_style == "tank":
+        return "tank", alias_key not in {"thresh"}
+    if "marksman" in tags:
+        return "marksman", False
+    if "assassin" in tags and "tank" not in tags:
+        return "assassin", "mage" not in tags or alias_key not in {"ahri", "leblanc"}
+    if default_style == "ad_bruiser" or ("fighter" in tags and default_style != "ap_burst"):
+        return "fighter", True
+    if default_style == "ad_lethality":
+        return "assassin", "marksman" not in tags
+    if default_style in ("ad_crit", "ad_onhit"):
+        is_melee = "fighter" in tags or "assassin" in tags
+        return ("fighter" if is_melee and "marksman" not in tags else "marksman"), is_melee
+    if "tank" in tags:
+        return "tank", True
+    return "mage", frontline
+
+
 def champion_profile(
     champion: Champion | None,
     build: ChampionBuild | None = None,
@@ -1328,33 +1599,44 @@ def champion_profile(
         return ChampionProfile()
 
     alias_key = (champion.alias or "").strip().casefold()
+    tags = {tag.casefold() for tag in champion.tags}
+    knockup_ratio = _KNOCKUP_RATIO_BY_ALIAS.get(alias_key, 0.0)
+    has_suppression = alias_key in _SUPPRESSION_ALIASES
+    true_dmg = _TRUE_DMG_BY_ALIAS.get(alias_key, 0.0)
+
     raw = _CHAMPION_TRAITS_RAW.get(alias_key)
     if raw is not None:
         default_style = str(raw.get("style", "ap_burst"))
         allowed = tuple(raw.get("allowed") or (default_style,))  # type: ignore[arg-type]
         if default_style not in allowed:
             allowed = (default_style, *allowed)
+        frontline = bool(raw.get("frontline", False))
+        base_role, is_melee = _infer_prior_role_and_range(alias_key, default_style, tags, frontline)
         return ChampionProfile(
             ad_ratio=float(raw.get("ad", 0.5)),  # type: ignore[arg-type]
             ap_ratio=float(raw.get("ap", 0.5)),  # type: ignore[arg-type]
             default_style=default_style,
             allowed_styles=allowed,
+            base_role=base_role,
             tankiness=float(raw.get("tank", 0.0)),  # type: ignore[arg-type]
             heal_score=float(raw.get("heal", 0.0)),  # type: ignore[arg-type]
             shield_score=float(raw.get("shield", 0.0)),  # type: ignore[arg-type]
             crit_score=float(raw.get("crit", 0.0)),  # type: ignore[arg-type]
             as_score=float(raw.get("as", 0.0)),  # type: ignore[arg-type]
             cc_score=float(raw.get("cc", 0.0)),  # type: ignore[arg-type]
+            knockup_ratio=knockup_ratio,
+            has_suppression=has_suppression,
+            true_dmg_score=true_dmg,
             burst_score=float(raw.get("burst", 0.0)),  # type: ignore[arg-type]
             poke_score=float(raw.get("poke", 0.0)),  # type: ignore[arg-type]
-            frontline=bool(raw.get("frontline", False)),
+            frontline=frontline,
+            is_melee=is_melee,
             aoe_anti_heal=bool(raw.get("aoe_ah", False)),
             is_hybrid=bool(raw.get("hybrid", False)),
         )
 
     # Automatic fallback for champions not explicitly listed above: infer from
     # core builds (actual ARAM stats) + Riot role tags.
-    tags = {tag.casefold() for tag in champion.tags}
     ad_votes = 0.0
     ap_votes = 0.0
     tank_votes = 0.0
@@ -1438,20 +1720,27 @@ def champion_profile(
         allowed = ("ad_bruiser", "tank", "ad_lethality")
 
     is_hybrid = (0.3 <= ad_ratio <= 0.7) and ("mage" in tags and ("marksman" in tags or "fighter" in tags or "tank" in tags))
+    frontline = ("tank" in tags) or (default_style == "tank") or (default_style == "ad_bruiser" and tank_votes >= 1.5)
+    base_role, is_melee = _infer_prior_role_and_range(alias_key, default_style, tags, frontline)
     return ChampionProfile(
         ad_ratio=round(ad_ratio, 2),
         ap_ratio=round(ap_ratio, 2),
         default_style=default_style,
         allowed_styles=tuple(dict.fromkeys(allowed)),
+        base_role=base_role,
         tankiness=min(1.0, tank_votes / 4.0),
         heal_score=0.45 if "support" in tags else 0.15,
         shield_score=0.45 if "support" in tags else 0.1,
         crit_score=min(1.0, crit_votes / 3.0),
         as_score=min(1.0, as_votes / 3.0),
         cc_score=0.7 if "tank" in tags else (0.5 if "support" in tags else 0.25),
+        knockup_ratio=knockup_ratio,
+        has_suppression=has_suppression,
+        true_dmg_score=true_dmg,
         burst_score=0.75 if "assassin" in tags else (0.55 if "mage" in tags else 0.25),
         poke_score=0.6 if "mage" in tags else 0.2,
-        frontline=("tank" in tags) or (default_style == "tank") or (default_style == "ad_bruiser" and tank_votes >= 1.5),
+        frontline=frontline,
+        is_melee=is_melee,
         aoe_anti_heal=default_style == "ap_dps",
         is_hybrid=is_hybrid,
     )

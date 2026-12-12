@@ -20,6 +20,7 @@ import urllib3
 from ..data.models import (
     ActivePlayerStats,
     ChampSelectState,
+    DeathEventSummary,
     ItemRef,
     ItemSnapshot,
     LiveGameSnapshot,
@@ -361,11 +362,119 @@ def _locate_self_index(
     return None
 
 
+def _extract_event_list(raw_events: Any) -> list[dict[str, Any]]:
+    if isinstance(raw_events, dict):
+        items = raw_events.get("Events")
+        if isinstance(items, list):
+            return [row for row in items if isinstance(row, dict)]
+        return []
+    if isinstance(raw_events, list):
+        return [row for row in raw_events if isinstance(row, dict)]
+    return []
+
+
+def _parse_last_death_event(
+    raw_events: Any,
+    raw_rows: list[dict[str, Any]],
+    players: list[PlayerSnapshot],
+    *,
+    self_index: int | None,
+    active_player: dict[str, Any],
+    summoner_hint: str | Iterable[str],
+) -> DeathEventSummary | None:
+    """Find the most recent ``ChampionKill`` event where the local player was slain."""
+
+    events = _extract_event_list(raw_events)
+    if not events or self_index is None or self_index >= len(players):
+        return None
+
+    self_full, self_base = _collect_identity_keys(raw_rows[self_index], extra_hints=summoner_hint)
+    act_full, act_base = _collect_identity_keys(active_player)
+    self_full |= act_full
+    self_base |= act_base
+    if not self_full and not self_base:
+        return None
+
+    player_keys = [_collect_identity_keys(row) for row in raw_rows]
+    self_team = players[self_index].team
+
+    def _matches_self(raw_name: Any) -> bool:
+        full, base = _split_identity(raw_name)
+        if full and full in self_full:
+            return True
+        return bool(base and base in self_base)
+
+    def _resolve_participant(raw_name: Any) -> PlayerSnapshot | None:
+        full, base = _split_identity(raw_name)
+        if not full and not base:
+            return None
+        if full:
+            for idx, (p_full, _p_base) in enumerate(player_keys):
+                if full in p_full:
+                    return players[idx]
+        if base:
+            matches = [idx for idx, (_p_full, p_base) in enumerate(player_keys) if base in p_base]
+            if len(matches) == 1:
+                return players[matches[0]]
+            enemy_matches = [idx for idx in matches if players[idx].team != self_team]
+            if enemy_matches:
+                return players[enemy_matches[0]]
+            if matches:
+                return players[matches[0]]
+        return None
+
+    latest_row: dict[str, Any] | None = None
+    latest_key = (-1.0, -1)
+    for idx, ev in enumerate(events):
+        if str(ev.get("EventName") or "") != "ChampionKill":
+            continue
+        if not _matches_self(ev.get("VictimName")):
+            continue
+        ev_time = _safe_float(ev.get("EventTime"), 0.0)
+        ev_id = _safe_int(ev.get("EventID"), idx)
+        sort_key = (ev_time, ev_id)
+        if latest_row is None or sort_key >= latest_key:
+            latest_row = ev
+            latest_key = sort_key
+
+    if latest_row is None:
+        return None
+
+    killer_raw = str(latest_row.get("KillerName") or "").strip()
+    killer_player = _resolve_participant(killer_raw)
+    raw_assisters = latest_row.get("Assisters")
+    assister_names: list[str] = []
+    assister_cids: list[int] = []
+    assister_cnames: list[str] = []
+    if isinstance(raw_assisters, list):
+        for entry in raw_assisters:
+            aname = str(entry or "").strip()
+            if not aname:
+                continue
+            assister_names.append(aname)
+            aplayer = _resolve_participant(aname)
+            if aplayer is not None and aplayer.champion_id > 0 and aplayer.champion_id not in assister_cids:
+                assister_cids.append(aplayer.champion_id)
+                assister_cnames.append(aplayer.champion_name)
+
+    return DeathEventSummary(
+        event_id=_safe_int(latest_row.get("EventID"), 0),
+        event_time=max(0.0, _safe_float(latest_row.get("EventTime"), 0.0)),
+        killer_name=killer_raw,
+        killer_champion_id=killer_player.champion_id if killer_player else 0,
+        killer_champion_name=killer_player.champion_name if killer_player else "",
+        assister_names=tuple(assister_names),
+        assister_champion_ids=tuple(assister_cids),
+        assister_champion_names=tuple(assister_cnames),
+    )
+
+
 def parse_playerlist(
     raw_players: Any,
     *,
     active_player: dict[str, Any] | None = None,
     game_data: dict[str, Any] | None = None,
+    events: Any = None,
     summoner_hint: str | Iterable[str] = "",
     my_champion_id_hint: int = 0,
     champion_lookup: Callable[[str], tuple[int, str] | None] | None = None,
@@ -469,6 +578,14 @@ def parse_playerlist(
             allies.append(updated)
 
     enemy_team_id = enemies[0].team if enemies else ("CHAOS" if self_team == "ORDER" else "ORDER")
+    last_death_event = _parse_last_death_event(
+        events,
+        raw_rows,
+        players,
+        self_index=self_index,
+        active_player=active,
+        summoner_hint=summoner_hint,
+    )
     return LiveGameSnapshot(
         available=True,
         in_game=True,
@@ -481,6 +598,7 @@ def parse_playerlist(
         self_player=self_player,
         my_team=TeamSnapshot(team_id=self_team, is_enemy=False, players=tuple(allies), hidden_count=0),
         enemy_team=TeamSnapshot(team_id=enemy_team_id, is_enemy=True, players=tuple(enemies), hidden_count=0),
+        last_death_event=last_death_event,
         updated_at=timestamp,
         stale=False,
         error="",
@@ -504,6 +622,7 @@ def parse_live_game(
         payload.get("allPlayers"),
         active_player=payload.get("activePlayer") if isinstance(payload.get("activePlayer"), dict) else None,
         game_data=payload.get("gameData") if isinstance(payload.get("gameData"), dict) else None,
+        events=payload.get("events"),
         summoner_hint=summoner_hint,
         my_champion_id_hint=my_champion_id_hint,
         champion_lookup=champion_lookup,
@@ -743,6 +862,8 @@ class LiveClientReader:
                 self_player=prev.self_player,
                 my_team=prev.my_team,
                 enemy_team=prev.enemy_team,
+                last_death_event=prev.last_death_event,
+                death_recap_ocr=prev.death_recap_ocr,
                 updated_at=prev.updated_at,
                 stale=True,
                 error=error,

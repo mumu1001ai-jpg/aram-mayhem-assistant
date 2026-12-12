@@ -120,10 +120,14 @@ function fmtLiveTeam(label, team) {
 
 function fmtLiveRecommendation(rec) {
   if (!rec) return '当前无法生成对局出装推荐（尚未识别到英雄）。'
+  const roleSuffix = rec.detected_role_label ? `｜${rec.detected_role_label}` : ''
   const lines = [
-    `${rec.champion_name} · 对局出装建议（${rec.recommended_route_label || rec.detected_style_label || '常规'}）`,
+    `${rec.champion_name} · 对局出装建议（${rec.recommended_route_label || rec.detected_style_label || '常规'}${roleSuffix}）`,
   ]
   if (rec.route_reason) lines.push(`路线：${rec.route_reason}`)
+  if (rec.last_death?.available && rec.last_death.recommended_focus) {
+    lines.push(`上次阵亡：${rec.last_death.recommended_focus}`)
+  }
   if (rec.context?.threat_pattern_label) {
     lines.push(`策略：${rec.context.threat_pattern_label}${rec.context.strategy_advice ? ` — ${rec.context.strategy_advice}` : ''}`)
   }

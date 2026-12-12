@@ -1075,7 +1075,9 @@ class FloatingOverlay(QWidget):
                 for p in ((live.get("enemy_team") or {}).get("players") or [])
             ),
             rec.get("champion_id"),
+            rec.get("detected_role"),
             rec.get("recommended_route"),
+            ((rec.get("last_death") or {}).get("dominant_label")),
             tuple(item.get("id") for item in (rec.get("next_items") or [])),
             tuple(item.get("id") for item in (rec.get("quick_components") or [])),
         )
@@ -1381,6 +1383,8 @@ class FloatingOverlay(QWidget):
         head = QHBoxLayout()
         head.setSpacing(5)
         head.addWidget(_label("本局动态建议", "Section"))
+        if rec.get("detected_role_label"):
+            head.addWidget(_chip(rec["detected_role_label"], COLORS["teal"]))
         head.addWidget(_chip(rec.get("recommended_route_label") or "常规", COLORS["gold2"]))
         gold = float(rec.get("current_gold") or 0)
         if gold > 0:
@@ -1390,6 +1394,47 @@ class FloatingOverlay(QWidget):
 
         if rec.get("route_reason"):
             layout.addWidget(_label(rec["route_reason"], "Muted", wrap=True))
+
+        last_death = rec.get("last_death") or {}
+        if last_death.get("available"):
+            dtype = str(last_death.get("dominant_type") or "")
+            accent = (
+                "#6C9EFF"
+                if dtype == "magic"
+                else ("#F09B4F" if dtype == "physical" else ("#E8EEF7" if dtype == "true" else COLORS["gold2"]))
+            )
+            dbox = QFrame()
+            dbox.setObjectName("DeathRecapBox")
+            dbox.setStyleSheet(
+                f"QFrame#DeathRecapBox {{ border: 1px solid {accent}; background: #101A2B; border-radius: 8px; }}"
+            )
+            dlay = QVBoxLayout(dbox)
+            dlay.setContentsMargins(8, 6, 8, 6)
+            dlay.setSpacing(3)
+            src_tag = (
+                "左侧面板OCR"
+                if str(last_death.get("source") or "") in ("ocr_left_panel", "hybrid")
+                else "击杀归因"
+            )
+            dtop = QHBoxLayout()
+            dtop.setSpacing(5)
+            dtitle = _label(f"上次死亡：{last_death.get('dominant_label', '伤害分析')}", "Section", wrap=True)
+            dtitle.setStyleSheet(f"font-size: 10.5px; font-weight: 700; color: {accent};")
+            dtop.addWidget(dtitle, 1)
+            dtop.addWidget(_chip(src_tag, accent))
+            dlay.addLayout(dtop)
+            rec_items = last_death.get("recommended_item_names") or []
+            focus_line = (
+                f"针对推荐：优先补【{' / '.join(rec_items)}】"
+                if rec_items
+                else str(last_death.get("recommended_focus") or "")
+            )
+            if last_death.get("killer_champion_name"):
+                focus_line += f"（击杀：{last_death['killer_champion_name']}）"
+            flbl = _label(focus_line, "Muted", wrap=True)
+            flbl.setStyleSheet(f"font-size: 10px; color: {COLORS['text']};")
+            dlay.addWidget(flbl)
+            layout.addWidget(dbox)
 
         ctx = rec.get("context") or {}
         if ctx.get("threat_pattern_label"):
@@ -1414,7 +1459,10 @@ class FloatingOverlay(QWidget):
             brow.addStretch(1)
             layout.addLayout(brow)
 
-        for alert in (rec.get("alerts") or [])[:2]:
+        filtered_alerts = [
+            a for a in (rec.get("alerts") or []) if not (last_death.get("available") and a.get("title") == "上次阵亡伤害复盘")
+        ]
+        for alert in filtered_alerts[:2]:
             color = COLORS["gold2"] if alert.get("level") == "warn" else COLORS["teal"]
             lbl = _label(f"• {alert.get('title', '')}：{alert.get('detail', '')}", "Muted", wrap=True)
             lbl.setStyleSheet(f"font-size: 10px; color: {color};")

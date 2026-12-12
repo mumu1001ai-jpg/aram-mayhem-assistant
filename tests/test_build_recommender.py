@@ -9,6 +9,8 @@ import pytest
 from src.data.build_recommender import recommend_build
 from src.data.models import (
     ActivePlayerStats,
+    DeathDamageProfile,
+    DeathEventSummary,
     ItemSnapshot,
     LiveGameSnapshot,
     PlayerSnapshot,
@@ -304,4 +306,200 @@ def test_normal_balanced_match_strictly_prioritizes_core_items(real_repo: StatsR
     assert "优先核心装" in rec.context.threat_pattern_label
     assert rec.quick_components == ()
     assert all(item.role == "核心" for item in rec.next_items[:3])
+
+
+def test_fighters_and_tanks_never_get_qss_even_vs_heavy_cc_and_suppression(real_repo: StatsRepository) -> None:
+    """Scenario 10: Fighters & Tanks never waste gold on QSS/Mercurial; rely on Tenacity/Sterak's instead."""
+    enemies = [
+        _player(real_repo, "Malzahar", items=("6653", "3020"), kills=7, deaths=2, is_enemy=True),
+        _player(real_repo, "Lissandra", items=("3118", "3157"), kills=6, deaths=2, is_enemy=True),
+        _player(real_repo, "Leona", items=("3068",), kills=1, deaths=3, assists=14, is_enemy=True),
+        _player(real_repo, "Morgana", items=("6653",), kills=3, deaths=3, assists=10, is_enemy=True),
+        _player(real_repo, "Jinx", items=("3031",), kills=4, deaths=3, is_enemy=True),
+    ]
+    aatrox = _player(real_repo, "Aatrox", items=("6610",), is_self=True)
+    rec_fighter = recommend_build(
+        _match(aatrox, [_player(real_repo, "Ornn"), _player(real_repo, "Ahri")], enemies, gold=1800.0),
+        real_repo,
+    )
+    assert rec_fighter is not None
+    assert rec_fighter.detected_role == "fighter"
+    assert all(i.id != "3140" for i in rec_fighter.quick_components)
+    assert all(i.id != "3139" for i in rec_fighter.next_items)
+    assert rec_fighter.boots[0].id == "3111"  # Mercury's Treads for real non-knockup CC + AP
+
+    ornn = _player(real_repo, "Ornn", items=("3084",), is_self=True)
+    rec_tank = recommend_build(
+        _match(ornn, [_player(real_repo, "Jinx"), _player(real_repo, "Ahri")], enemies, gold=1800.0),
+        real_repo,
+    )
+    assert rec_tank is not None
+    assert rec_tank.detected_role == "tank"
+    assert all(i.id != "3140" for i in rec_tank.quick_components)
+    assert all(i.id != "3139" for i in rec_tank.next_items)
+
+
+def test_knockup_cc_mordekaiser_and_cleanse_do_not_falsely_recommend_qss(real_repo: StatsRepository) -> None:
+    """Scenario 11: Knockups (Malphite/Yasuo/Vi/Alistar) + Mordekaiser never trigger QSS; Cleanse skips QSS unless suppressed."""
+    # 11A: Pure knockup + Mordekaiser -> QSS is useless against both!
+    knockup_enemies = [
+        _player(real_repo, "Yasuo", items=("3031", "3006"), kills=8, deaths=2, is_enemy=True),
+        _player(real_repo, "Vi", items=("6610", "3071"), kills=6, deaths=2, is_enemy=True),
+        _player(real_repo, "Malphite", items=("3068",), kills=2, deaths=3, assists=10, is_enemy=True),
+        _player(real_repo, "Alistar", items=("3190",), kills=1, deaths=4, assists=12, is_enemy=True),
+        _player(real_repo, "Mordekaiser", items=("4633",), kills=5, deaths=3, is_enemy=True),
+    ]
+    jinx = _player(real_repo, "Jinx", items=("3031",), is_self=True)
+    rec_knockup = recommend_build(
+        _match(jinx, [_player(real_repo, "Ornn"), _player(real_repo, "Ahri")], knockup_enemies, gold=1600.0),
+        real_repo,
+    )
+    assert rec_knockup is not None
+    assert rec_knockup.detected_role == "marksman"
+    assert all(i.id != "3140" for i in rec_knockup.quick_components)
+    assert all(i.id != "3139" for i in rec_knockup.next_items)
+    assert any("击飞" in a.title for a in rec_knockup.alerts)
+
+    # 11B: Stun/Root pick CC (Leona + Lissandra + TwistedFate), ADC WITHOUT Cleanse -> recommends QSS; WITH Cleanse -> skips QSS!
+    pick_enemies = [
+        _player(real_repo, "Lissandra", items=("3118", "4645"), kills=7, deaths=2, is_enemy=True),
+        _player(real_repo, "TwistedFate", items=("3100", "3094"), kills=6, deaths=2, is_enemy=True),
+        _player(real_repo, "Leona", items=("3068",), kills=1, deaths=3, assists=12, is_enemy=True),
+        _player(real_repo, "Jhin", items=("3031",), kills=4, deaths=3, is_enemy=True),
+    ]
+    rec_no_cleanse = recommend_build(
+        _match(jinx, [_player(real_repo, "Ornn")], pick_enemies, gold=1600.0),
+        real_repo,
+    )
+    assert rec_no_cleanse is not None
+    assert any(i.id == "3140" for i in rec_no_cleanse.quick_components)
+
+    jinx_cleanse = PlayerSnapshot(
+        champion_id=jinx.champion_id,
+        champion_name=jinx.champion_name,
+        raw_champion_name=jinx.raw_champion_name,
+        team=jinx.team,
+        level=jinx.level,
+        kills=jinx.kills,
+        deaths=jinx.deaths,
+        assists=jinx.assists,
+        summoner_spells=("闪现", "净化"),
+        items=jinx.items,
+        is_self=True,
+        is_enemy=False,
+    )
+    rec_with_cleanse = recommend_build(
+        _match(jinx_cleanse, [_player(real_repo, "Ornn")], pick_enemies, gold=1600.0),
+        real_repo,
+    )
+    assert rec_with_cleanse is not None
+    assert all(i.id != "3140" for i in rec_with_cleanse.quick_components)
+
+    # 11C: True Suppression (Malzahar) STILL triggers QSS even when carrying Cleanse!
+    supp_enemies = [
+        _player(real_repo, "Malzahar", items=("6653", "3116"), kills=7, deaths=2, is_enemy=True),
+        *pick_enemies[:3],
+    ]
+    rec_supp = recommend_build(
+        _match(jinx_cleanse, [_player(real_repo, "Ornn")], supp_enemies, gold=1600.0),
+        real_repo,
+    )
+    assert rec_supp is not None
+    assert any(i.id == "3140" for i in rec_supp.quick_components)
+
+
+def test_holistic_role_switches_from_early_component_and_fighter_frontline_context(
+    real_repo: StatsRepository,
+) -> None:
+    """Scenario 12: 1200G Lost Chapter Malphite switches to AP dive assassin; Fighter adapts to team frontline."""
+    # Malphite starting with only Lost Chapter (3802, 1200G) -> detected as AP dive assassin, not tank!
+    ap_malph = _player(real_repo, "Malphite", items=("3802",), is_self=True)
+    enemies = [
+        _player(real_repo, "Jinx", items=("3031",), is_enemy=True),
+        _player(real_repo, "Lux", items=("6655",), is_enemy=True),
+    ]
+    rec_malph = recommend_build(
+        _match(ap_malph, [_player(real_repo, "Ornn"), _player(real_repo, "Jhin")], enemies, gold=1600.0),
+        real_repo,
+    )
+    assert rec_malph is not None
+    assert rec_malph.recommended_route == "ap_burst"
+    assert rec_malph.detected_role == "assassin"
+    assert "法系" in rec_malph.detected_role_label
+
+    # Fighter with tank ally -> vamp DPS; Fighter with 0 frontline allies -> frontline mitigation
+    aatrox = _player(real_repo, "Aatrox", items=("6610",), is_self=True)
+    rec_with_tank = recommend_build(
+        _match(aatrox, [_player(real_repo, "Ornn"), _player(real_repo, "Jinx"), _player(real_repo, "Lux")], enemies),
+        real_repo,
+    )
+    rec_solo_front = recommend_build(
+        _match(aatrox, [_player(real_repo, "Jinx"), _player(real_repo, "Lux"), _player(real_repo, "Xerath")], enemies),
+        real_repo,
+    )
+    assert rec_with_tank is not None and rec_solo_front is not None
+    assert "吸血" in rec_with_tank.detected_role_label
+    assert "抗伤" in rec_solo_front.detected_role_label
+
+
+def test_last_death_damage_recap_ocr_and_event_fallback_prompt_counter_items(
+    real_repo: StatsRepository,
+) -> None:
+    """Scenario 13: Last-death high magic share prompts explicit dominant label & MR survival items."""
+    me = _player(real_repo, "Aatrox", items=("6610",), kills=3, deaths=3, is_self=True)
+    allies = [_player(real_repo, "Jinx"), _player(real_repo, "Ahri")]
+    malph = _player(real_repo, "Malphite", items=("3118", "4645"), kills=6, deaths=2, is_enemy=True)
+    lux = _player(real_repo, "Lux", items=("6655",), kills=5, deaths=2, is_enemy=True)
+    jinx = _player(real_repo, "Jinx", items=("3031",), kills=2, deaths=4, is_enemy=True)
+
+    # 13A: Event attribution fallback (killed by AP Malphite + Lux assist)
+    base_snap = _match(me, allies, [malph, lux, jinx], gold=1500.0)
+    event_snap = LiveGameSnapshot(
+        **{
+            **base_snap.__dict__,
+            "last_death_event": DeathEventSummary(
+                event_id=9,
+                event_time=310.0,
+                killer_name="EnemyMalph",
+                killer_champion_id=malph.champion_id,
+                killer_champion_name=malph.champion_name,
+                assister_champion_ids=(lux.champion_id,),
+                assister_champion_names=(lux.champion_name,),
+            ),
+        }
+    )
+    rec_ev = recommend_build(event_snap, real_repo)
+    assert rec_ev is not None
+    assert rec_ev.last_death is not None and rec_ev.last_death.available is True
+    assert rec_ev.last_death.source == "event_attribution"
+    assert rec_ev.last_death.dominant_type == "magic"
+    assert "魔法伤害最高" in rec_ev.last_death.dominant_label
+    assert any(name in ("玛莫提乌斯之噬", "振奋盔甲", "海克斯饮魔刀") for name in rec_ev.last_death.recommended_item_names)
+    assert "推荐补" in rec_ev.last_death.recommended_focus
+
+    # 13B: Left-screen OCR physical dominance overrides and recommends physical mitigation (Death's Dance / Sterak's)
+    ocr_snap = LiveGameSnapshot(
+        **{
+            **event_snap.__dict__,
+            "death_recap_ocr": DeathDamageProfile(
+                available=True,
+                source="ocr_left_panel",
+                physical_share=0.78,
+                magic_share=0.18,
+                true_share=0.04,
+                total_damage=1980,
+                dominant_type="physical",
+                dominant_label="物理伤害最高（物理 78% / 魔法 22%）",
+                confidence=0.92,
+            ),
+        }
+    )
+    rec_ocr = recommend_build(ocr_snap, real_repo)
+    assert rec_ocr is not None
+    assert rec_ocr.last_death is not None
+    assert rec_ocr.last_death.source == "hybrid"
+    assert rec_ocr.last_death.dominant_type == "physical"
+    assert any(name in ("死亡之舞", "斯特拉克的挑战护手", "兰顿之兆") for name in rec_ocr.last_death.recommended_item_names)
+    assert any(i.id in ("6333", "3053") for i in rec_ocr.next_items[:3])
+
 
