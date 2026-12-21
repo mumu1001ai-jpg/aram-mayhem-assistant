@@ -13,6 +13,8 @@ Endpoints (all JSON, CORS enabled for the local DSH page):
     GET  /live?include_build=0
     GET  /live/build?champion=&augments=&style=
     POST /live/build {"champion": "亚索", "augments": ["珠光护手"], "style": ""}
+    GET  /mmr?refresh=0
+    POST /mmr/refresh
     GET  /champions?q=&limit=
     GET  /champion?champion=亚索&top=5
     GET  /augments?champion=157&augments=3081,1030&top=5
@@ -54,6 +56,7 @@ from src.data.models import (
     Augment,
     AugmentEvaluation,
     AugmentMatch,
+    AugmentSnapshot,
     BuildRecommendation,
     Champion,
     ChampionBuild,
@@ -64,19 +67,28 @@ from src.data.models import (
     ItemRef,
     ItemSnapshot,
     LiveGameSnapshot,
+    MatchMMRSnapshot,
+    PlayerAugmentRating,
+    PlayerMMR,
     PlayerSnapshot,
     RecommendedItem,
+    TeamMMRSummary,
     TeamSnapshot,
 )
 from src.data.scoring import recommendation_score, tags_for_candidate
 from src.data.store import StatsRepository
 from src.lcu.connector import LCUAuthError, LCUClient, LCUConnector, LCUError, QueueInfo
 from src.lcu.listener import parse_champ_select, parse_queue_info
-from src.lcu.live_client import LiveClientReader, champ_select_live_snapshot
+from src.lcu.live_client import LiveClientReader, _normalize_augment_rarity, champ_select_live_snapshot
+from src.lcu.mmr_roster import build_mmr_roster
+from src.mmr.augment_rating import enrich_match_mmr_with_augments
+from src.mmr.cache import MMRCache
+from src.mmr.provider import LocalLCUProvider
+from src.mmr.service import MMRTracker
 
 log = logging.getLogger("aram-dsh-service")
 
-VERSION = "0.7.2"
+VERSION = "0.8.1"
 IN_GAME_PHASES = {"GameStart", "InProgress", "Reconnect"}
 _IDLE_PHASES = {"None", "Lobby", "Matchmaking", "EndOfGame", "WaitingForStats"}
 
@@ -251,6 +263,38 @@ def _item_snapshot_json(item: ItemSnapshot) -> dict[str, Any]:
     }
 
 
+def _augment_snapshot_json(aug: AugmentSnapshot) -> dict[str, Any]:
+    return {
+        "id": aug.id,
+        "name": aug.name,
+        "raw_name": aug.raw_name,
+        "rarity": aug.rarity,
+    }
+
+
+def _delta_pp_label(delta: float) -> str:
+    if abs(delta) < 0.0005:
+        return "±0.0"
+    return f"{delta * 100:+.1f}"
+
+
+def _player_augment_rating_json(rating: PlayerAugmentRating) -> dict[str, Any]:
+    return {
+        "id": rating.id,
+        "name": rating.name,
+        "rarity": rating.rarity,
+        "rarity_label": rating.rarity_label,
+        "tier": rating.tier,
+        "score": round(rating.score, 1),
+        "adjusted_win_rate": rating.adjusted_win_rate,
+        "win_rate_label": _pct(rating.adjusted_win_rate),
+        "delta": rating.delta,
+        "delta_label": _delta_pp_label(rating.delta),
+        "games": rating.games,
+        "has_champion_sample": rating.has_champion_sample,
+    }
+
+
 def _player_snapshot_json(player: PlayerSnapshot) -> dict[str, Any]:
     return {
         "champion_id": player.champion_id,
@@ -269,6 +313,7 @@ def _player_snapshot_json(player: PlayerSnapshot) -> dict[str, Any]:
         "respawn_timer": round(player.respawn_timer, 1),
         "summoner_spells": list(player.summoner_spells),
         "items": [_item_snapshot_json(item) for item in player.items],
+        "augments": [_augment_snapshot_json(aug) for aug in player.augments],
         "item_gold": player.item_gold,
         "is_self": player.is_self,
         "is_enemy": player.is_enemy,
@@ -281,6 +326,100 @@ def _team_snapshot_json(team: TeamSnapshot) -> dict[str, Any]:
         "is_enemy": team.is_enemy,
         "players": [_player_snapshot_json(player) for player in team.players],
         "hidden_count": team.hidden_count,
+    }
+
+
+def _player_mmr_json(player: PlayerMMR) -> dict[str, Any]:
+    return {
+        "key": player.key,
+        "puuid": player.puuid,
+        "riot_id": player.riot_id,
+        "summoner_name": player.summoner_name,
+        "display_name": player.display_name,
+        "champion_id": player.champion_id,
+        "champion_name": player.champion_name,
+        "team": player.team,
+        "is_self": player.is_self,
+        "is_enemy": player.is_enemy,
+        "mmr": player.mmr,
+        "mmr_low": player.mmr_low,
+        "mmr_high": player.mmr_high,
+        "sigma": player.sigma,
+        "status": player.status,
+        "status_label": player.status_label,
+        "confidence": player.confidence,
+        "rank_tier": player.rank_tier,
+        "rank_division": player.rank_division,
+        "rank_lp": player.rank_lp,
+        "rank_label": player.rank_label,
+        "rank_queue": player.rank_queue,
+        "rank_anchor": player.rank_anchor,
+        "mayhem_games": player.mayhem_games,
+        "mayhem_wins": player.mayhem_wins,
+        "mayhem_losses": player.mayhem_losses,
+        "mayhem_win_rate": player.mayhem_win_rate,
+        "mayhem_win_rate_label": _pct(player.mayhem_win_rate, 0) if player.mayhem_win_rate is not None else "--",
+        "mayhem_streak": player.mayhem_streak,
+        "counts_for_average": player.counts_for_average,
+        "source": player.source,
+        "updated_at": player.updated_at,
+        "error": player.error,
+        "augments": [_player_augment_rating_json(r) for r in player.augments],
+        "augment_total_score": round(player.augment_total_score, 1),
+        "augment_avg_score": round(player.augment_avg_score, 1) if player.augment_avg_score is not None else None,
+        "augment_delta_avg": player.augment_delta_avg,
+        "augment_delta_label": _delta_pp_label(player.augment_delta_avg),
+        "augment_rank": player.augment_rank,
+        "is_best_augment": player.is_best_augment,
+    }
+
+
+def _team_mmr_json(team: TeamMMRSummary) -> dict[str, Any]:
+    return {
+        "team_id": team.team_id,
+        "is_enemy": team.is_enemy,
+        "players": [_player_mmr_json(p) for p in team.players],
+        "hidden_count": team.hidden_count,
+        "average_mmr": team.average_mmr,
+        "valid_count": team.valid_count,
+        "total_count": team.total_count,
+        "min_mmr": team.min_mmr,
+        "max_mmr": team.max_mmr,
+        "augment_total_score": round(team.augment_total_score, 1),
+        "augment_avg_score": round(team.augment_avg_score, 1) if team.augment_avg_score is not None else None,
+        "augment_valid_count": team.augment_valid_count,
+    }
+
+
+def _match_mmr_json(snap: MatchMMRSnapshot) -> dict[str, Any]:
+    return {
+        "available": snap.available,
+        "in_game": snap.in_game,
+        "source": snap.source,
+        "game_mode": snap.game_mode,
+        "queue_id": snap.queue_id,
+        "game_id": snap.game_id,
+        "my_team": _team_mmr_json(snap.my_team),
+        "enemy_team": _team_mmr_json(snap.enemy_team),
+        "mmr_diff": snap.mmr_diff,
+        "balance_label": snap.balance_label,
+        "augment_status": snap.augment_status,
+        "augment_diff": round(snap.augment_diff, 1) if snap.augment_diff is not None else None,
+        "augment_best_key": snap.augment_best_key,
+        "augment_best_name": snap.augment_best_name,
+        "augment_best_champion": snap.augment_best_champion,
+        "augment_best_total": round(snap.augment_best_total, 1),
+        "augment_best_avg": round(snap.augment_best_avg, 1) if snap.augment_best_avg is not None else None,
+        "augment_best_delta": snap.augment_best_delta,
+        "augment_best_delta_label": _delta_pp_label(snap.augment_best_delta),
+        "augment_note": snap.augment_note,
+        "progress_done": snap.progress_done,
+        "progress_total": snap.progress_total,
+        "loading": snap.loading,
+        "updated_at": snap.updated_at,
+        "refresh_cooldown_left": snap.refresh_cooldown_left,
+        "note": snap.note,
+        "error": snap.error,
     }
 
 
@@ -469,9 +608,23 @@ class AramService:
         self._client: LCUClient | None = None
         self._client_key: tuple[int, str] | None = None
         self._summoner_name = ""
+        self._summoner_puuid = ""
         self._summoner_hints: tuple[str, ...] = ()
+        self._gameflow_session: dict[str, Any] | None = None
+        self._champ_select_session: dict[str, Any] | None = None
         self._state = None
         self._queue = QueueInfo()
+        mmr_cfg = self.settings.settings.mmr
+        self.mmr_cache_path = self.db_path.parent / "mmr_cache.sqlite3"
+        self.mmr_tracker = MMRTracker(
+            MMRCache(self.mmr_cache_path),
+            sample_matches=mmr_cfg.sample_matches,
+            base_mmr=mmr_cfg.base_mmr,
+            cache_ttl_minutes=mmr_cfg.cache_ttl_minutes,
+            concurrency=mmr_cfg.concurrency,
+            request_interval=mmr_cfg.request_interval,
+            refresh_cooldown_seconds=mmr_cfg.refresh_cooldown_seconds,
+        )
         self._live_champion = 0
         self._live_champion_at = 0.0
         self._lcu_lock = threading.RLock()
@@ -485,6 +638,11 @@ class AramService:
         self._death_recap_key: tuple[int, int] = (0, 0)
         self._death_recap_tries = 0
         self._death_recap_last_try = 0.0
+        self._cd_augments_lock = threading.Lock()
+        self._cd_augments_loaded = False
+        self._cd_augments_loaded_at = 0.0
+        self._cd_augments_by_id: dict[int, tuple[int, str, str]] = {}
+        self._cd_augments_by_name: dict[str, tuple[int, str, str]] = {}
 
     def _ensure_data(self) -> None:
         try:
@@ -616,6 +774,70 @@ class AramService:
             return None
         return item
 
+    def _ensure_cd_augments_loaded(self) -> None:
+        with self._cd_augments_lock:
+            now = time.monotonic()
+            if self._cd_augments_loaded or (now - self._cd_augments_loaded_at) < 30.0:
+                return
+            with self._lcu_lock:
+                client = self._client
+            if client is None:
+                return
+            self._cd_augments_loaded_at = now
+            try:
+                rows = client.cherry_augments()
+            except Exception:
+                log.debug("Could not load LCU cherry-augments.json", exc_info=True)
+                return
+            by_id: dict[int, tuple[int, str, str]] = {}
+            by_name: dict[str, tuple[int, str, str]] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    aid = int(row.get("id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if aid <= 0:
+                    continue
+                name = str(row.get("nameTRA") or row.get("name") or "").strip()
+                rarity = _normalize_augment_rarity(row.get("rarity"))
+                entry = (aid, name, rarity)
+                by_id[aid] = entry
+                if name:
+                    by_name[name.casefold()] = entry
+            if by_id:
+                self._cd_augments_by_id = by_id
+                self._cd_augments_by_name = by_name
+                self._cd_augments_loaded = True
+
+    def _augment_lookup(self, raw_id_or_name: int | str) -> tuple[int, str, str] | None:
+        """Resolve an augment ID or name via local repo, matcher, then LCU cherry-augments cache."""
+
+        if isinstance(raw_id_or_name, int) or (
+            isinstance(raw_id_or_name, str) and raw_id_or_name.strip().isdigit()
+        ):
+            try:
+                aid = int(raw_id_or_name)
+            except (TypeError, ValueError):
+                aid = 0
+            if aid > 0:
+                aug = self.repo.get_augment(aid)
+                if aug is not None:
+                    return aug.id, aug.name, aug.rarity
+                self._ensure_cd_augments_loaded()
+                return self._cd_augments_by_id.get(aid)
+            return None
+
+        text = str(raw_id_or_name or "").strip()
+        if not text:
+            return None
+        matched = self.matcher.match_augment(text)
+        if matched is not None and matched.match_score >= 0.78:
+            return matched.augment.id, matched.augment.name, matched.augment.rarity
+        self._ensure_cd_augments_loaded()
+        return self._cd_augments_by_name.get(text.casefold())
+
     def _summoner_identity_hints(self) -> tuple[str, ...]:
         if self._summoner_hints:
             return self._summoner_hints
@@ -634,6 +856,7 @@ class AramService:
             my_champion_id_hint=state.my_champion_id if state else 0,
             champion_lookup=self._champion_lookup_tuple,
             item_lookup=self._item_lookup,
+            augment_lookup=self._augment_lookup,
         )
         found_id = snap.self_player.champion_id if snap.available and snap.self_player else 0
         self._live_champion = found_id
@@ -662,6 +885,7 @@ class AramService:
                 my_champion_id_hint=state.my_champion_id if state else 0,
                 champion_lookup=self._champion_lookup_tuple,
                 item_lookup=self._item_lookup,
+                augment_lookup=self._augment_lookup,
                 force=force,
             )
             if live_snap.available:
@@ -900,6 +1124,63 @@ class AramService:
             force=force,
         )
 
+    def mmr(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Return read-only ARAM: Mayhem estimated MMR for both teams."""
+
+        if not self.settings.settings.mmr.enabled:
+            return {
+                "ok": True,
+                "server_time": time.time(),
+                "mmr": _match_mmr_json(
+                    MatchMMRSnapshot(available=False, error="隐藏分估算功能已在设置中关闭")
+                ),
+            }
+        lcu = self._lcu_snapshot()
+        phase = str(lcu.get("phase") or "")
+        with self._lcu_lock:
+            client = self._client
+            gameflow = self._gameflow_session
+            select = self._champ_select_session
+            self_puuid = self._summoner_puuid
+            self_hints = self._summoner_identity_hints()
+
+        live_snap: LiveGameSnapshot | None = None
+        if lcu.get("in_game") or not lcu.get("connected"):
+            live_snap = self.live_reader.fetch(
+                summoner_hint=self_hints,
+                my_champion_id_hint=self._state.my_champion_id if self._state else 0,
+                champion_lookup=self._champion_lookup_tuple,
+                item_lookup=self._item_lookup,
+                augment_lookup=self._augment_lookup,
+            )
+
+        roster = build_mmr_roster(
+            gameflow,
+            select,
+            live_snap,
+            phase=phase,
+            self_puuid=self_puuid,
+            self_hints=self_hints,
+            champion_by_id=self._champion_by_id_tuple,
+            augment_lookup=self._augment_lookup,
+        )
+        provider = LocalLCUProvider(client) if client is not None else None
+        err = ""
+        if not roster.available:
+            err = str(lcu.get("error") or (live_snap.error if live_snap else "") or "当前未在选人或对局中")
+        snap = self.mmr_tracker.snapshot(roster, provider, refresh=refresh, error=err)
+        snap = enrich_match_mmr_with_augments(
+            snap,
+            (*roster.my_team, *roster.enemy_team),
+            self.repo,
+            self.matcher,
+        )
+        return {
+            "ok": True,
+            "server_time": time.time(),
+            "mmr": _match_mmr_json(snap),
+        }
+
     def _lcu_snapshot(self) -> dict[str, Any]:
         with self._lcu_lock:
             try:
@@ -928,13 +1209,17 @@ class AramService:
                 self._client = LCUClient(credentials, timeout=3.0)
                 self._client_key = key
                 self._summoner_name = ""
+                self._summoner_puuid = ""
                 self._summoner_hints = ()
+                self._gameflow_session = None
+                self._champ_select_session = None
                 try:
                     summoner = self._client.current_summoner() or {}
                     display_name = str(summoner.get("displayName") or "").strip()
                     game_name = str(summoner.get("gameName") or "").strip()
                     tag_line = str(summoner.get("tagLine") or "").strip()
                     raw_summoner = str(summoner.get("summonerName") or "").strip()
+                    self._summoner_puuid = str(summoner.get("puuid") or "").strip()
                     self._summoner_name = display_name or game_name or raw_summoner
                     hints: list[str] = []
                     for candidate in (
@@ -952,6 +1237,7 @@ class AramService:
             try:
                 phase = self._client.phase()
                 session = self._client.gameflow_session()
+                self._gameflow_session = session
                 queue = parse_queue_info(session)
                 if queue.queue_id or queue.queue_name or queue.game_mode:
                     self._queue = queue
@@ -959,8 +1245,10 @@ class AramService:
                     queue = self._queue
                 if phase == "ChampSelect":
                     select = self._client.champ_select_session()
+                    self._champ_select_session = select
                     self._state = parse_champ_select(select, phase=phase, queue=queue)
                 elif phase in _IDLE_PHASES:
+                    self._champ_select_session = None
                     self._state = None
                     self._live_champion = 0
                 elif self._state is None and self._queue.queue_id:
@@ -1559,6 +1847,9 @@ def _handler_for(service: AramService):
                             style=style,
                         ),
                     )
+                if path == "/mmr":
+                    refresh = (query.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
+                    return self._send(200, service.mmr(refresh=refresh))
                 if path == "/champions":
                     return self._send(
                         200,
@@ -1615,6 +1906,8 @@ def _handler_for(service: AramService):
                             style=str(body.get("style") or ""),
                         ),
                     )
+                if path == "/mmr/refresh":
+                    return self._send(200, service.mmr(refresh=True))
                 if path == "/refresh":
                     return self._send(200, {"ok": True, "meta": service.refresh(str(body.get("url") or ""))})
                 if path == "/sync-latest":
@@ -1694,6 +1987,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         server.server_close()
         service.live_reader.close()
+        service.mmr_tracker.close()
         service.repo.close()
     return 0
 

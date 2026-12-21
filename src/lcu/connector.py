@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import psutil
 import requests
@@ -152,6 +153,85 @@ class LCUClient:
     def current_summoner(self) -> dict[str, Any] | None:
         value = self.get("/lol-summoner/v1/current-summoner")
         return value if isinstance(value, dict) else None
+
+    def summoner_by_puuid(self, puuid: str) -> dict[str, Any] | None:
+        pid = str(puuid or "").strip()
+        if not pid:
+            return None
+        safe_pid = quote(pid, safe="")
+        try:
+            value = self.get(f"/lol-summoner/v2/summoners/puuid/{safe_pid}")
+            if isinstance(value, dict):
+                return value
+        except LCUAuthError:
+            raise
+        except LCUError:
+            pass
+        value = self.get(f"/lol-summoner/v1/summoners?puuid={safe_pid}")
+        return value if isinstance(value, dict) else None
+
+    def summoner_by_id(self, summoner_id: int) -> dict[str, Any] | None:
+        sid = int(summoner_id or 0)
+        if sid <= 0:
+            return None
+        value = self.get(f"/lol-summoner/v1/summoners/{sid}")
+        return value if isinstance(value, dict) else None
+
+    def get_raw(self, path: str) -> tuple[int, Any]:
+        """GET an LCU path and return ``(status_code, parsed_json_or_none)``.
+
+        Only HTTP 401 raises ``LCUAuthError`` (expired lockfile token); HTTP 403
+        is returned as ``(403, None)`` so per-player privacy-restricted endpoints
+        (such as hidden match history) do not tear down the whole LCU session.
+        """
+
+        if not path.startswith("/"):
+            path = "/" + path
+        url = self.credentials.base_url + path
+        with self._lock:
+            try:
+                response = self._session.request("GET", url, timeout=self.timeout)
+            except requests.RequestException as exc:
+                raise LCUError(f"LCU 请求失败: GET {path}: {exc}") from exc
+        if response.status_code == 401:
+            raise LCUAuthError("LCU 认证失败（HTTP 401）")
+        if response.status_code in (403, 404) or not response.content:
+            return response.status_code, None
+        if not response.ok:
+            return response.status_code, None
+        try:
+            return response.status_code, response.json()
+        except ValueError:
+            return response.status_code, None
+
+    def ranked_stats(self, puuid: str) -> dict[str, Any] | None:
+        pid = str(puuid or "").strip()
+        if not pid:
+            return None
+        code, value = self.get_raw(f"/lol-ranked/v1/ranked-stats/{quote(pid, safe='')}")
+        return value if (code == 200 and isinstance(value, dict)) else None
+
+    def match_history_raw(
+        self,
+        puuid: str,
+        *,
+        beg_index: int = 0,
+        end_index: int = 49,
+    ) -> tuple[int, dict[str, Any] | list[Any] | None]:
+        pid = str(puuid or "").strip()
+        if not pid:
+            return 400, None
+        beg = max(0, int(beg_index))
+        end = max(beg + 1, int(end_index))
+        path = f"/lol-match-history/v1/products/lol/{quote(pid, safe='')}/matches?begIndex={beg}&endIndex={end}"
+        code, value = self.get_raw(path)
+        if code != 200 or not isinstance(value, (dict, list)):
+            return code, None
+        return code, value
+
+    def match_history(self, puuid: str, *, beg_index: int = 0, end_index: int = 40) -> dict[str, Any] | list[Any] | None:
+        code, value = self.match_history_raw(puuid, beg_index=beg_index, end_index=end_index)
+        return value if code == 200 else None
 
     def champion_summary(self) -> list[dict[str, Any]]:
         value = self.get("/lol-game-data/assets/v1/champion-summary.json", default=[])

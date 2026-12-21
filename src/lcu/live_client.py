@@ -19,6 +19,7 @@ import urllib3
 
 from ..data.models import (
     ActivePlayerStats,
+    AugmentSnapshot,
     ChampSelectState,
     DeathEventSummary,
     ItemRef,
@@ -250,6 +251,127 @@ def _parse_items(
     return tuple(parsed)
 
 
+_AUGMENT_LIST_KEYS: tuple[str, ...] = (
+    "augments",
+    "playerAugments",
+    "cherryAugments",
+    "selectedAugments",
+    "arenaAugments",
+    "perkAugments",
+)
+_AUGMENT_SLOT_KEYS: tuple[str, ...] = tuple(
+    key for idx in range(1, 7) for key in (f"playerAugment{idx}", f"augment{idx}")
+)
+
+
+def _normalize_augment_rarity(raw_rarity: Any) -> str:
+    low = str(raw_rarity or "").strip().casefold()
+    if "prism" in low:
+        return "prismatic"
+    if "silver" in low:
+        return "silver"
+    if "gold" in low:
+        return "gold"
+    return ""
+
+
+def _parse_augments(
+    source: dict[str, Any] | None,
+    augment_lookup: Callable[[int | str], tuple[int, str, str] | None] | None = None,
+) -> tuple[AugmentSnapshot, ...]:
+    """Extract ARAM: Mayhem / Arena augment entries from a Riot player object.
+
+    Handles both list payloads (``augments`` / ``playerAugments`` /
+    ``cherryAugments``) and flat numbered IDs (``playerAugment1..6``).  Returns
+    an empty tuple when the local client build does not expose augment data.
+    """
+
+    if not isinstance(source, dict):
+        return ()
+
+    raw_entries: list[Any] = []
+    for key in _AUGMENT_LIST_KEYS:
+        val = source.get(key)
+        if isinstance(val, list) and val:
+            raw_entries.extend(val)
+    for key in _AUGMENT_SLOT_KEYS:
+        val = source.get(key)
+        if val not in (None, "", 0, "0"):
+            raw_entries.append(val)
+
+    if not raw_entries:
+        return ()
+
+    parsed: list[AugmentSnapshot] = []
+    seen_keys: set[tuple[int, str]] = set()
+    for entry in raw_entries:
+        aid = 0
+        raw_name = ""
+        disp_name = ""
+        rarity = ""
+
+        if isinstance(entry, dict):
+            aid = _safe_int(entry.get("id") or entry.get("augmentId") or entry.get("augmentID"), 0)
+            disp_name = str(entry.get("displayName") or entry.get("name") or "").strip()
+            raw_name = str(entry.get("rawDisplayName") or entry.get("apiName") or disp_name).strip()
+            rarity = _normalize_augment_rarity(entry.get("rarity") or entry.get("tier"))
+        elif isinstance(entry, bool):
+            continue
+        elif isinstance(entry, int):
+            aid = entry
+        elif isinstance(entry, str):
+            text = entry.strip()
+            if not text:
+                continue
+            if text.isdigit():
+                aid = int(text)
+            else:
+                raw_name = text
+                disp_name = text
+        else:
+            continue
+
+        if aid <= 0 and not disp_name and not raw_name:
+            continue
+
+        resolved_id = aid
+        resolved_name = disp_name
+        resolved_rarity = rarity
+        if augment_lookup is not None:
+            found = None
+            if aid > 0:
+                found = augment_lookup(aid)
+            if found is None and disp_name:
+                found = augment_lookup(disp_name)
+            if found is None and raw_name and raw_name != disp_name:
+                found = augment_lookup(raw_name)
+            if found is not None:
+                f_id, f_name, f_rarity = found
+                if f_id > 0:
+                    resolved_id = f_id
+                if f_name:
+                    resolved_name = f_name
+                if f_rarity and not resolved_rarity:
+                    resolved_rarity = _normalize_augment_rarity(f_rarity)
+
+        final_name = resolved_name or raw_name or (f"海克斯 {resolved_id}" if resolved_id > 0 else "")
+        if not final_name:
+            continue
+        dedup_key = (resolved_id, final_name if resolved_id <= 0 else "")
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        parsed.append(
+            AugmentSnapshot(
+                id=max(0, resolved_id),
+                name=final_name,
+                raw_name=raw_name,
+                rarity=resolved_rarity,
+            )
+        )
+    return tuple(parsed[:6])
+
+
 def _parse_active_stats(active_player: Any) -> ActivePlayerStats | None:
     if not isinstance(active_player, dict):
         return None
@@ -479,6 +601,7 @@ def parse_playerlist(
     my_champion_id_hint: int = 0,
     champion_lookup: Callable[[str], tuple[int, str] | None] | None = None,
     item_lookup: Callable[[str], ItemRef | None] | None = None,
+    augment_lookup: Callable[[int | str], tuple[int, str, str] | None] | None = None,
     now: float | None = None,
 ) -> LiveGameSnapshot:
     """Parse Riot Live Client ``playerlist`` (and optional ``activePlayer``/``gameData``)."""
@@ -523,6 +646,7 @@ def parse_playerlist(
                 respawn_timer=max(0.0, _safe_float(row.get("respawnTimer"), 0.0)),
                 summoner_spells=_parse_spells(row.get("summonerSpells")),
                 items=_parse_items(row.get("items"), item_lookup=item_lookup),
+                augments=_parse_augments(row, augment_lookup=augment_lookup),
                 is_self=False,
                 is_enemy=False,
             )
@@ -548,9 +672,13 @@ def parse_playerlist(
     allies: list[PlayerSnapshot] = []
     enemies: list[PlayerSnapshot] = []
     self_player: PlayerSnapshot | None = None
+    active_augs = _parse_augments(active, augment_lookup=augment_lookup)
     for idx, player in enumerate(players):
         is_self = self_index is not None and idx == self_index
         is_enemy = bool(player.team and player.team != self_team)
+        augments = player.augments
+        if is_self and not augments and active_augs:
+            augments = active_augs
         updated = PlayerSnapshot(
             champion_id=player.champion_id,
             champion_name=player.champion_name,
@@ -567,6 +695,7 @@ def parse_playerlist(
             respawn_timer=player.respawn_timer,
             summoner_spells=player.summoner_spells,
             items=player.items,
+            augments=augments,
             is_self=is_self,
             is_enemy=is_enemy,
         )
@@ -612,6 +741,7 @@ def parse_live_game(
     my_champion_id_hint: int = 0,
     champion_lookup: Callable[[str], tuple[int, str] | None] | None = None,
     item_lookup: Callable[[str], ItemRef | None] | None = None,
+    augment_lookup: Callable[[int | str], tuple[int, str, str] | None] | None = None,
     now: float | None = None,
 ) -> LiveGameSnapshot:
     """Parse Riot Live Client ``allgamedata`` JSON payload."""
@@ -627,6 +757,7 @@ def parse_live_game(
         my_champion_id_hint=my_champion_id_hint,
         champion_lookup=champion_lookup,
         item_lookup=item_lookup,
+        augment_lookup=augment_lookup,
         now=now,
     )
 
@@ -752,6 +883,7 @@ class LiveClientReader:
         my_champion_id_hint: int = 0,
         champion_lookup: Callable[[str], tuple[int, str] | None] | None = None,
         item_lookup: Callable[[str], ItemRef | None] | None = None,
+        augment_lookup: Callable[[int | str], tuple[int, str, str] | None] | None = None,
         force: bool = False,
     ) -> LiveGameSnapshot:
         """Fetch the latest in-game snapshot, at most once per ``min_interval``."""
@@ -771,6 +903,7 @@ class LiveClientReader:
                 my_champion_id_hint=my_champion_id_hint,
                 champion_lookup=champion_lookup,
                 item_lookup=item_lookup,
+                augment_lookup=augment_lookup,
             )
             self._last_snapshot = snapshot
             return snapshot
@@ -782,6 +915,7 @@ class LiveClientReader:
         my_champion_id_hint: int,
         champion_lookup: Callable[[str], tuple[int, str] | None] | None,
         item_lookup: Callable[[str], ItemRef | None] | None,
+        augment_lookup: Callable[[int | str], tuple[int, str, str] | None] | None,
     ) -> LiveGameSnapshot:
         now = time.time()
         all_url = f"{self.base_url}/liveclientdata/allgamedata"
@@ -797,6 +931,7 @@ class LiveClientReader:
                     my_champion_id_hint=my_champion_id_hint,
                     champion_lookup=champion_lookup,
                     item_lookup=item_lookup,
+                    augment_lookup=augment_lookup,
                     now=now,
                 )
                 if snapshot.available:
@@ -827,6 +962,7 @@ class LiveClientReader:
                     my_champion_id_hint=my_champion_id_hint,
                     champion_lookup=champion_lookup,
                     item_lookup=item_lookup,
+                    augment_lookup=augment_lookup,
                     now=now,
                 )
             return LiveGameSnapshot(

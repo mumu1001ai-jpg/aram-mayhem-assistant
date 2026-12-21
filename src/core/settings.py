@@ -93,6 +93,17 @@ class DemoSettings:
 
 
 @dataclass
+class MMRSettings:
+    enabled: bool = True
+    cache_ttl_minutes: float = 30.0
+    sample_matches: int = 30
+    base_mmr: int = 1500
+    concurrency: int = 2
+    request_interval: float = 0.15
+    refresh_cooldown_seconds: float = 10.0
+
+
+@dataclass
 class Settings:
     version: int = 1
     window: WindowSettings = field(default_factory=WindowSettings)
@@ -102,6 +113,7 @@ class Settings:
     data: DataSettings = field(default_factory=DataSettings)
     ui: UISettings = field(default_factory=UISettings)
     demo: DemoSettings = field(default_factory=DemoSettings)
+    mmr: MMRSettings = field(default_factory=MMRSettings)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any] | None) -> Settings:
@@ -114,6 +126,7 @@ class Settings:
             "data": DataSettings,
             "ui": UISettings,
             "demo": DemoSettings,
+            "mmr": MMRSettings,
         }
 
         def merged(section: str) -> dict[str, Any]:
@@ -134,6 +147,7 @@ class Settings:
             data=DataSettings(**merged("data")),
             ui=UISettings(**merged("ui")),
             demo=DemoSettings(**merged("demo")),
+            mmr=MMRSettings(**merged("mmr")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -182,6 +196,12 @@ class Settings:
             setattr(self.vision, attr, [round(x, 4), round(y, 4), round(width, 4), round(height, 4)])
 
         self.data.refresh_hours = max(0.25, min(24 * 30, float(self.data.refresh_hours)))
+        self.mmr.cache_ttl_minutes = max(1.0, min(24 * 60.0, float(self.mmr.cache_ttl_minutes)))
+        self.mmr.sample_matches = max(5, min(60, int(self.mmr.sample_matches)))
+        self.mmr.base_mmr = max(1000, min(2200, int(self.mmr.base_mmr)))
+        self.mmr.concurrency = max(1, min(4, int(self.mmr.concurrency)))
+        self.mmr.request_interval = max(0.05, min(2.0, float(self.mmr.request_interval)))
+        self.mmr.refresh_cooldown_seconds = max(0.0, min(120.0, float(self.mmr.refresh_cooldown_seconds)))
         return warnings
 
     def seed_path(self) -> Path:

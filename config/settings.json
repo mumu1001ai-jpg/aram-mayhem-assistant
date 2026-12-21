@@ -70,5 +70,14 @@
   },
   "demo": {
     "enabled": false
+  },
+  "mmr": {
+    "enabled": true,
+    "cache_ttl_minutes": 30.0,
+    "sample_matches": 30,
+    "base_mmr": 1500,
+    "concurrency": 2,
+    "request_interval": 0.15,
+    "refresh_cooldown_seconds": 10.0
   }
 }

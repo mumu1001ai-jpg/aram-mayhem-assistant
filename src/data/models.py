@@ -288,6 +288,28 @@ class ActivePlayerStats:
 
 
 @dataclass(frozen=True)
+class AugmentSnapshot:
+    id: int = 0
+    name: str = ""
+    raw_name: str = ""
+    rarity: str = ""
+
+
+@dataclass(frozen=True)
+class PlayerAugmentRating:
+    id: int = 0
+    name: str = ""
+    rarity: str = "gold"
+    rarity_label: str = "黄金"
+    tier: str = "T2"
+    score: float = 0.0
+    adjusted_win_rate: float = 0.5
+    delta: float = 0.0
+    games: int = 0
+    has_champion_sample: bool = False
+
+
+@dataclass(frozen=True)
 class PlayerSnapshot:
     champion_id: int = 0
     champion_name: str = ""
@@ -304,6 +326,7 @@ class PlayerSnapshot:
     respawn_timer: float = 0.0
     summoner_spells: tuple[str, ...] = ()
     items: tuple[ItemSnapshot, ...] = ()
+    augments: tuple[AugmentSnapshot, ...] = ()
     is_self: bool = False
     is_enemy: bool = False
 
@@ -463,6 +486,98 @@ class BuildRecommendation:
     last_death: DeathDamageProfile | None = None
     selected_augments: tuple[str, ...] = ()
     note: str = ""
+
+
+@dataclass(frozen=True)
+class PlayerMMR:
+    key: str
+    puuid: str = ""
+    riot_id: str = ""
+    summoner_name: str = ""
+    display_name: str = ""
+    champion_id: int = 0
+    champion_name: str = ""
+    team: str = ""
+    is_self: bool = False
+    is_enemy: bool = False
+    mmr: int | None = None
+    mmr_low: int | None = None
+    mmr_high: int | None = None
+    sigma: float = 0.0
+    status: str = "pending"  # ok | cached | pending | hidden | no_sample | unrevealed | error
+    status_label: str = "查询中"
+    confidence: str = "none"  # high | medium | low | none
+    rank_tier: str = ""
+    rank_division: str = ""
+    rank_lp: int = 0
+    rank_label: str = "无排位"
+    rank_queue: str = ""
+    rank_anchor: int = 1500
+    mayhem_games: int = 0
+    mayhem_wins: int = 0
+    mayhem_losses: int = 0
+    mayhem_win_rate: float | None = None
+    mayhem_streak: int = 0
+    source: str = "lcu_local"
+    updated_at: float = 0.0
+    error: str = ""
+    # Current-match augment evaluation (ARAM: Mayhem)
+    augments: tuple[PlayerAugmentRating, ...] = ()
+    augment_total_score: float = 0.0
+    augment_avg_score: float | None = None
+    augment_delta_avg: float = 0.0
+    augment_rank: int = 0
+    is_best_augment: bool = False
+
+    @property
+    def counts_for_average(self) -> bool:
+        return self.mmr is not None and self.status in ("ok", "cached")
+
+
+@dataclass(frozen=True)
+class TeamMMRSummary:
+    team_id: str = ""
+    is_enemy: bool = False
+    players: tuple[PlayerMMR, ...] = ()
+    hidden_count: int = 0
+    average_mmr: float | None = None
+    valid_count: int = 0
+    total_count: int = 0
+    min_mmr: int | None = None
+    max_mmr: int | None = None
+    augment_total_score: float = 0.0
+    augment_avg_score: float | None = None
+    augment_valid_count: int = 0
+
+
+@dataclass(frozen=True)
+class MatchMMRSnapshot:
+    available: bool = False
+    in_game: bool = False
+    source: str = "none"  # live_and_lcu | lcu_champ_select | live_only | none
+    game_mode: str = ""
+    queue_id: int | None = None
+    game_id: int = 0
+    my_team: TeamMMRSummary = field(default_factory=lambda: TeamMMRSummary(team_id="ALLY", is_enemy=False))
+    enemy_team: TeamMMRSummary = field(default_factory=lambda: TeamMMRSummary(team_id="ENEMY", is_enemy=True))
+    mmr_diff: float | None = None
+    balance_label: str = ""
+    augment_status: str = "unavailable"  # ok | partial | champ_select | unavailable
+    augment_diff: float | None = None
+    augment_best_key: str = ""
+    augment_best_name: str = ""
+    augment_best_champion: str = ""
+    augment_best_total: float = 0.0
+    augment_best_avg: float | None = None
+    augment_best_delta: float = 0.0
+    augment_note: str = ""
+    progress_done: int = 0
+    progress_total: int = 0
+    loading: bool = False
+    updated_at: float = 0.0
+    refresh_cooldown_left: float = 0.0
+    note: str = ""
+    error: str = ""
 
 
 @dataclass(frozen=True)

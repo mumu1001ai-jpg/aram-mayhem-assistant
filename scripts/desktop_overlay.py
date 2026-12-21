@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import html
 import json
 import logging
 import math
@@ -162,7 +163,7 @@ QLabel#Toast {{
 QPushButton#Tab {{
   background: transparent; border: none;
   border-bottom: 2px solid transparent;
-  color: {COLORS["muted"]}; padding: 7px 10px 6px; font-size: 12px;
+  color: {COLORS["muted"]}; padding: 7px 7px 6px; font-size: 11px;
 }}
 QPushButton#Tab:checked {{
   color: {COLORS["gold2"]}; border-bottom: 2px solid {COLORS["gold"]};
@@ -224,6 +225,8 @@ def _clear(layout: QVBoxLayout) -> None:
             continue
         widget = item.widget()
         if widget is not None:
+            widget.hide()
+            widget.setParent(None)
             widget.deleteLater()
         child = item.layout()
         if child is not None:
@@ -260,6 +263,36 @@ def _chip(text: str, color: str | None = None) -> QLabel:
         "border-radius: 4px; font-size: 9px; padding: 1px 5px;"
     )
     return chip
+
+
+class ElideLabel(QLabel):
+    """Single-line label that elides with ``...`` so long Riot IDs never widen the panel."""
+
+    def __init__(self, text: str = "", object_name: str = "") -> None:
+        super().__init__("")
+        self._full_text = str(text or "")
+        if object_name:
+            self.setObjectName(object_name)
+        self.setMinimumWidth(0)
+        if self._full_text:
+            self.setToolTip(self._full_text)
+
+    def set_full_text(self, text: str) -> None:
+        self._full_text = str(text or "")
+        self.setToolTip(self._full_text)
+        self._apply_elide()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_elide()
+
+    def _apply_elide(self) -> None:
+        width = self.width()
+        if width <= 4:
+            self.setText(self._full_text)
+            return
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.TextElideMode.ElideRight, width)
+        self.setText(elided)
 
 
 def _rarity_badge(rarity: str, label: str) -> QLabel:
@@ -462,6 +495,9 @@ class FloatingOverlay(QWidget):
         self.persist_pref = persist_pref
         self.snap: dict[str, Any] | None = None
         self.live_data: dict[str, Any] | None = None
+        self.mmr_data: dict[str, Any] | None = None
+        self.mmr_error = ""
+        self.mmr_copied_note = ""
         self.scan: dict[str, Any] | None = None
         self.preview: dict[str, Any] | None = None
         self.service_error = ""
@@ -497,6 +533,8 @@ class FloatingOverlay(QWidget):
         self._api.snapshot_ready.connect(self._on_snapshot)
         self._api.snapshot_failed.connect(self._on_snapshot_error)
         self._api.live_ready.connect(self._on_live)
+        self._api.mmr_ready.connect(self._on_mmr)
+        self._api.mmr_failed.connect(self._on_mmr_error)
         self._api.scan_ready.connect(self._on_scan)
         self._api.scan_failed.connect(self._on_scan_error)
         self._api.champion_ready.connect(self._on_champion)
@@ -635,7 +673,13 @@ class FloatingOverlay(QWidget):
         self.tab_group = QButtonGroup(self)
         self.tab_buttons: list[QPushButton] = []
         for index, (key, text) in enumerate(
-            (("champ", "英雄"), ("augment", "推荐海克斯"), ("build", "出装"), ("live", "对局"))
+            (
+                ("champ", "英雄"),
+                ("augment", "推荐海克斯"),
+                ("build", "出装"),
+                ("live", "对局"),
+                ("mmr", "隐藏分"),
+            )
         ):
             button = QPushButton(text)
             button.setObjectName("Tab")
@@ -683,7 +727,10 @@ class FloatingOverlay(QWidget):
             self._clamp_to_screen()
             self._raise_topmost()
             self._api.get_snapshot()
-            self._api.get_live(self._preview_champion_id())
+            if self.tab == "mmr":
+                self._api.get_mmr()
+            else:
+                self._api.get_live(self._preview_champion_id())
             self._rebuild(force=True)
         else:
             self.stack.setCurrentIndex(0)
@@ -928,11 +975,23 @@ class FloatingOverlay(QWidget):
     def _poll_service(self) -> None:
         self._api.get_snapshot()
         if self.expanded:
-            self._api.get_live(self._preview_champion_id())
+            if self.tab == "mmr":
+                self._api.get_mmr()
+            else:
+                self._api.get_live(self._preview_champion_id())
 
     def _on_live(self, data: dict[str, Any]) -> None:
         self.live_data = data
         self._rebuild()
+
+    def _on_mmr(self, data: dict[str, Any]) -> None:
+        self.mmr_data = data
+        self.mmr_error = ""
+        self._rebuild()
+
+    def _on_mmr_error(self, message: str) -> None:
+        self.mmr_error = message
+        self._rebuild(force=True)
 
     def _on_snapshot(self, data: dict[str, Any]) -> None:
         self.snap = data
@@ -1054,11 +1113,14 @@ class FloatingOverlay(QWidget):
         my = snap.get("my_champion") or {}
         live = (self.live_data or {}).get("live") or {}
         rec = (self.live_data or {}).get("recommendation") or {}
+        mmr = (self.mmr_data or {}).get("mmr") or {}
         return (
             self.expanded,
             self.tab,
             self.service_error,
             self.scan_error,
+            self.mmr_error,
+            self.mmr_copied_note,
             self.scan.get("at") if self.scan else None,
             self.scanning,
             lcu.get("connected"),
@@ -1080,17 +1142,49 @@ class FloatingOverlay(QWidget):
             ((rec.get("last_death") or {}).get("dominant_label")),
             tuple(item.get("id") for item in (rec.get("next_items") or [])),
             tuple(item.get("id") for item in (rec.get("quick_components") or [])),
+            mmr.get("available"),
+            mmr.get("loading"),
+            mmr.get("progress_done"),
+            mmr.get("progress_total"),
+            mmr.get("mmr_diff"),
+            int(float(mmr.get("refresh_cooldown_left") or 0)),
+            mmr.get("augment_status"),
+            mmr.get("augment_diff"),
+            mmr.get("augment_best_key"),
+            mmr.get("augment_best_avg"),
+            (
+                (mmr.get("my_team") or {}).get("augment_total_score"),
+                (mmr.get("my_team") or {}).get("augment_avg_score"),
+                (mmr.get("enemy_team") or {}).get("augment_total_score"),
+                (mmr.get("enemy_team") or {}).get("augment_avg_score"),
+            ),
+            tuple(
+                (
+                    p.get("key"),
+                    p.get("status"),
+                    p.get("mmr"),
+                    p.get("display_name"),
+                    p.get("champion_name"),
+                    p.get("augment_avg_score"),
+                    p.get("is_best_augment"),
+                    tuple((a.get("id"), a.get("score")) for a in (p.get("augments") or [])),
+                )
+                for team in (mmr.get("my_team") or {}, mmr.get("enemy_team") or {})
+                for p in (team.get("players") or [])
+            ),
         )
 
     def _select_tab(self, key: str) -> None:
         self.tab = key
         for button, (tab_key, _) in zip(
             self.tab_buttons,
-            (("champ", ""), ("augment", ""), ("build", ""), ("live", "")),
+            (("champ", ""), ("augment", ""), ("build", ""), ("live", ""), ("mmr", "")),
         ):
             button.setChecked(tab_key == key)
         if key in ("build", "live") and self.expanded:
             self._api.get_live(self._preview_champion_id())
+        elif key == "mmr" and self.expanded:
+            self._api.get_mmr()
         self._rebuild(force=True)
 
     def _rebuild(self, force: bool = False) -> None:
@@ -1111,6 +1205,8 @@ class FloatingOverlay(QWidget):
             self._augment_view()
         elif self.tab == "live":
             self._live_view()
+        elif self.tab == "mmr":
+            self._mmr_view()
         else:
             self._build_view()
         meta = (self.snap or {}).get("meta") or {}
@@ -1580,6 +1676,545 @@ class FloatingOverlay(QWidget):
         render_team("己方阵容与装备", live.get("my_team") or {}, is_enemy=False)
         self.content_layout.addWidget(_label("仅读取客户端已公开信息（≤1次/秒）。", "Muted", wrap=True))
 
+    def _refresh_mmr(self) -> None:
+        self._api.get_mmr(refresh=True)
+
+    def _copy_riot_id(self, text: str) -> None:
+        if not text:
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+        self.mmr_copied_note = f"已复制 ID：{text}"
+        self._rebuild(force=True)
+        QTimer.singleShot(1800, self._clear_mmr_copied)
+
+    def _clear_mmr_copied(self) -> None:
+        if self.mmr_copied_note:
+            self.mmr_copied_note = ""
+            self._rebuild(force=True)
+
+    @staticmethod
+    def _mmr_color(score: int | None) -> str:
+        if score is None:
+            return COLORS["muted"]
+        if score >= 2400:
+            return "#C58BFF"
+        if score >= 2000:
+            return COLORS["gold2"]
+        if score >= 1700:
+            return COLORS["teal"]
+        if score >= 1400:
+            return COLORS["text"]
+        return COLORS["muted"]
+
+    def _mmr_view(self) -> None:
+        mmr = (self.mmr_data or {}).get("mmr") or {}
+        if self.mmr_error and not mmr.get("available"):
+            card = QFrame()
+            card.setObjectName("Card")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 14, 12, 14)
+            lay.setSpacing(6)
+            lay.addWidget(_label("隐藏分查询暂不可用", "Section", align=Qt.AlignmentFlag.AlignCenter))
+            lay.addWidget(_label(self.mmr_error, "Muted", wrap=True, align=Qt.AlignmentFlag.AlignCenter))
+            btn = QPushButton("重试")
+            btn.setObjectName("Ghost")
+            btn.clicked.connect(self._refresh_mmr)
+            lay.addWidget(btn, 0, Qt.AlignmentFlag.AlignCenter)
+            self.content_layout.addWidget(card)
+            return
+
+        if not self.mmr_data:
+            card = QFrame()
+            card.setObjectName("Card")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 16, 12, 16)
+            lay.addWidget(_label("正在读取对局隐藏分…", "Muted", wrap=True, align=Qt.AlignmentFlag.AlignCenter))
+            self.content_layout.addWidget(card)
+            return
+
+        if not mmr.get("available"):
+            card = QFrame()
+            card.setObjectName("Card")
+            lay = QVBoxLayout(card)
+            lay.setContentsMargins(12, 14, 12, 14)
+            lay.setSpacing(5)
+            lay.addWidget(_label("等待选人或对局", "Section", align=Qt.AlignmentFlag.AlignCenter))
+            lay.addWidget(
+                _label(
+                    mmr.get("error") or "进入选人或海克斯大乱斗对局后，自动估算双方预估隐藏分与均值。",
+                    "Muted",
+                    wrap=True,
+                    align=Qt.AlignmentFlag.AlignCenter,
+                )
+            )
+            btn = QPushButton("刷新")
+            btn.setObjectName("Ghost")
+            btn.clicked.connect(self._refresh_mmr)
+            lay.addWidget(btn, 0, Qt.AlignmentFlag.AlignCenter)
+            self.content_layout.addWidget(card)
+            return
+
+        my_team = mmr.get("my_team") or {}
+        enemy_team = mmr.get("enemy_team") or {}
+        my_avg = my_team.get("average_mmr")
+        en_avg = enemy_team.get("average_mmr")
+        diff = mmr.get("mmr_diff")
+        balance = str(mmr.get("balance_label") or "样本不足")
+        loading = bool(mmr.get("loading"))
+        prog_done = int(mmr.get("progress_done") or 0)
+        prog_total = int(mmr.get("progress_total") or 0)
+        cooldown = float(mmr.get("refresh_cooldown_left") or 0.0)
+
+        # ---- Top summary card (fits strictly inside 390px overlay) ----
+        summary = QFrame()
+        summary.setObjectName("Card")
+        summary.setStyleSheet("QFrame#Card { border: 1px solid #C8AA6E66; background: #131F32; border-radius: 11px; }")
+        slay = QVBoxLayout(summary)
+        slay.setContentsMargins(9, 8, 9, 8)
+        slay.setSpacing(6)
+
+        head = QHBoxLayout()
+        head.setSpacing(5)
+        head.addWidget(_label("预估隐藏分", "Section"))
+        if loading:
+            head.addWidget(_chip(f"查询中 {prog_done}/{prog_total}", COLORS["teal"]))
+        elif cooldown > 0:
+            head.addWidget(_chip(f"冷却 {int(cooldown + 0.9)}s", COLORS["gold2"]))
+        else:
+            head.addWidget(_chip("仅海斗", COLORS["gold2"]))
+        head.addStretch(1)
+        refresh_btn = QPushButton("刷新中" if loading else "刷新")
+        refresh_btn.setObjectName("Ghost")
+        refresh_btn.setEnabled(not loading and cooldown <= 0)
+        refresh_btn.setStyleSheet("padding: 3px 9px; font-size: 10px;")
+        refresh_btn.clicked.connect(self._refresh_mmr)
+        head.addWidget(refresh_btn)
+        slay.addLayout(head)
+
+        cmp_row = QHBoxLayout()
+        cmp_row.setSpacing(4)
+
+        def avg_box(title: str, avg_val: Any, valid: int, total: int, color: str, align: Any) -> QVBoxLayout:
+            box = QVBoxLayout()
+            box.setSpacing(0)
+            t = QLabel(title)
+            t.setObjectName("Sub")
+            t.setAlignment(align)
+            box.addWidget(t)
+            v = QLabel(f"{round(float(avg_val)):,}" if avg_val is not None else "--")
+            v.setStyleSheet(f"font-size: 19px; font-weight: 700; color: {color};")
+            v.setAlignment(align)
+            box.addWidget(v)
+            cnt = QLabel(f"有效 {valid}/{total} 人")
+            cnt.setStyleSheet(f"font-size: 9px; color: {COLORS['muted']};")
+            cnt.setAlignment(align)
+            box.addWidget(cnt)
+            return box
+
+        cmp_row.addLayout(
+            avg_box(
+                "己方均值",
+                my_avg,
+                int(my_team.get("valid_count") or 0),
+                int(my_team.get("total_count") or 0),
+                COLORS["teal"],
+                Qt.AlignmentFlag.AlignLeft,
+            ),
+            1,
+        )
+
+        mid_box = QVBoxLayout()
+        mid_box.setSpacing(2)
+        if my_avg is not None and en_avg is not None:
+            d_disp = round(float(my_avg)) - round(float(en_avg))
+            d_color = COLORS["green"] if d_disp >= 45 else (COLORS["red"] if d_disp <= -45 else COLORS["gold2"])
+            diff_text = f"{d_disp:+d}"
+        elif diff is not None:
+            d_val = float(diff)
+            d_color = COLORS["green"] if d_val >= 45 else (COLORS["red"] if d_val <= -45 else COLORS["gold2"])
+            diff_text = f"{d_val:+.0f}"
+        else:
+            d_color = COLORS["muted"]
+            diff_text = "VS"
+        pill = QLabel(diff_text)
+        pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pill.setStyleSheet(
+            f"background: {d_color}18; color: {d_color}; border: 1px solid {d_color}66; "
+            "border-radius: 6px; font-size: 11px; font-weight: 700; padding: 2px 8px;"
+        )
+        mid_box.addWidget(pill, 0, Qt.AlignmentFlag.AlignCenter)
+        blbl = QLabel(balance)
+        blbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        blbl.setStyleSheet(f"font-size: 9px; color: {d_color}; font-weight: 600;")
+        mid_box.addWidget(blbl)
+        cmp_row.addLayout(mid_box, 1)
+
+        cmp_row.addLayout(
+            avg_box(
+                "敌方均值",
+                en_avg,
+                int(enemy_team.get("valid_count") or 0),
+                int(enemy_team.get("total_count") or 0),
+                COLORS["red"],
+                Qt.AlignmentFlag.AlignRight,
+            ),
+            1,
+        )
+        slay.addLayout(cmp_row)
+
+        # Dual-color proportional average bar
+        bar = QFrame()
+        bar.setFixedHeight(6)
+        bar.setStyleSheet("background: #1B2A40; border-radius: 3px;")
+        bar_lay = QHBoxLayout(bar)
+        bar_lay.setContentsMargins(0, 0, 0, 0)
+        bar_lay.setSpacing(1)
+        if my_avg is not None and en_avg is not None:
+            left_w = max(20, min(80, round(50 + float(diff or 0) * 0.12)))
+            right_w = max(20, 100 - left_w)
+            seg_l = QFrame()
+            seg_l.setStyleSheet(f"background: {COLORS['teal']}; border-radius: 3px;")
+            seg_r = QFrame()
+            seg_r.setStyleSheet(f"background: {COLORS['red']}; border-radius: 3px;")
+            bar_lay.addWidget(seg_l, left_w)
+            bar_lay.addWidget(seg_r, right_w)
+        slay.addWidget(bar)
+
+        if self.mmr_copied_note:
+            note_lbl = _label(self.mmr_copied_note, "Muted", wrap=True)
+            note_lbl.setStyleSheet(f"font-size: 9px; color: {COLORS['green']};")
+            slay.addWidget(note_lbl)
+        elif mmr.get("note"):
+            note_lbl = _label(mmr["note"], "Muted", wrap=True)
+            note_lbl.setStyleSheet(f"font-size: 9px; color: {COLORS['muted']};")
+            slay.addWidget(note_lbl)
+
+        self.content_layout.addWidget(summary)
+
+        # ---- Match augment rating banner (compact, fits strictly inside 390px) ----
+        aug_status = str(mmr.get("augment_status") or "unavailable")
+        aug_note = str(mmr.get("augment_note") or "")
+        if aug_status in ("ok", "partial"):
+            aug_card = QFrame()
+            aug_card.setObjectName("Card")
+            aug_card.setStyleSheet(
+                "QFrame#Card { border: 1px solid #C8AA6E55; background: #121E30; border-radius: 10px; }"
+            )
+            alay = QVBoxLayout(aug_card)
+            alay.setContentsMargins(9, 7, 9, 7)
+            alay.setSpacing(5)
+
+            ahead = QHBoxLayout()
+            ahead.setSpacing(5)
+            ahead.addWidget(_label("本局海克斯总评", "Section"))
+            my_av_cnt = int(my_team.get("augment_valid_count") or 0)
+            en_av_cnt = int(enemy_team.get("augment_valid_count") or 0)
+            all_tot = int(my_team.get("total_count") or 0) + int(enemy_team.get("total_count") or 0)
+            if aug_status == "ok":
+                ahead.addWidget(_chip("全员", COLORS["green"]))
+            else:
+                ahead.addWidget(_chip(f"部分 {my_av_cnt + en_av_cnt}/{all_tot}", COLORS["teal"]))
+            ahead.addStretch(1)
+            ahead.addWidget(_label("0–100 / 个", "Muted"))
+            alay.addLayout(ahead)
+
+            acmp = QHBoxLayout()
+            acmp.setSpacing(4)
+
+            def aug_team_box(
+                title: str,
+                avg_val: Any,
+                total_val: Any,
+                valid_cnt: int,
+                color: str,
+                align: Any,
+            ) -> QVBoxLayout:
+                box = QVBoxLayout()
+                box.setSpacing(0)
+                t = QLabel(title)
+                t.setObjectName("Sub")
+                t.setAlignment(align)
+                box.addWidget(t)
+                v = QLabel(f"均 {float(avg_val):.1f}" if avg_val is not None else "--")
+                v.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {color};")
+                v.setAlignment(align)
+                box.addWidget(v)
+                sub = QLabel(f"总 {round(float(total_val or 0))} · {valid_cnt}人")
+                sub.setStyleSheet(f"font-size: 9px; color: {COLORS['muted']};")
+                sub.setAlignment(align)
+                box.addWidget(sub)
+                return box
+
+            my_aug_avg = my_team.get("augment_avg_score")
+            en_aug_avg = enemy_team.get("augment_avg_score")
+            acmp.addLayout(
+                aug_team_box(
+                    "己方海克斯",
+                    my_aug_avg,
+                    my_team.get("augment_total_score"),
+                    my_av_cnt,
+                    COLORS["teal"],
+                    Qt.AlignmentFlag.AlignLeft,
+                ),
+                1,
+            )
+
+            amid = QVBoxLayout()
+            amid.setSpacing(2)
+            aug_diff = mmr.get("augment_diff")
+            if my_aug_avg is not None and en_aug_avg is not None:
+                ad_val = round(float(my_aug_avg), 1) - round(float(en_aug_avg), 1)
+                ad_color = COLORS["green"] if ad_val >= 2.0 else (COLORS["red"] if ad_val <= -2.0 else COLORS["gold2"])
+                ad_text = f"{ad_val:+.1f}"
+                ad_desc = "己方更契合" if ad_val >= 2.0 else ("敌方更契合" if ad_val <= -2.0 else "契合相当")
+            elif aug_diff is not None:
+                ad_val = float(aug_diff)
+                ad_color = COLORS["green"] if ad_val >= 2.0 else (COLORS["red"] if ad_val <= -2.0 else COLORS["gold2"])
+                ad_text = f"{ad_val:+.1f}"
+                ad_desc = "己方更契合" if ad_val >= 2.0 else ("敌方更契合" if ad_val <= -2.0 else "契合相当")
+            else:
+                ad_color = COLORS["muted"]
+                ad_text = "VS"
+                ad_desc = "待对比"
+            apill = QLabel(ad_text)
+            apill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            apill.setStyleSheet(
+                f"background: {ad_color}18; color: {ad_color}; border: 1px solid {ad_color}66; "
+                "border-radius: 6px; font-size: 10.5px; font-weight: 700; padding: 1px 7px;"
+            )
+            amid.addWidget(apill, 0, Qt.AlignmentFlag.AlignCenter)
+            albl_desc = QLabel(ad_desc)
+            albl_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            albl_desc.setStyleSheet(f"font-size: 9px; color: {ad_color}; font-weight: 600;")
+            amid.addWidget(albl_desc)
+            acmp.addLayout(amid, 1)
+
+            acmp.addLayout(
+                aug_team_box(
+                    "敌方海克斯",
+                    en_aug_avg,
+                    enemy_team.get("augment_total_score"),
+                    en_av_cnt,
+                    COLORS["red"],
+                    Qt.AlignmentFlag.AlignRight,
+                ),
+                1,
+            )
+            alay.addLayout(acmp)
+
+            best_name = str(mmr.get("augment_best_name") or "")
+            best_avg = mmr.get("augment_best_avg")
+            if best_name and best_avg is not None:
+                best_champ = str(mmr.get("augment_best_champion") or "")
+                best_total = float(mmr.get("augment_best_total") or 0.0)
+                best_delta = float(mmr.get("augment_best_delta") or 0.0)
+                best_dlabel = str(mmr.get("augment_best_delta_label") or "±0.0")
+                d_col = COLORS["green"] if best_delta > 0.0005 else (COLORS["red"] if best_delta < -0.0005 else COLORS["muted"])
+                mvp_box = QFrame()
+                mvp_box.setObjectName("AugMvpBox")
+                mvp_box.setStyleSheet(
+                    "QFrame#AugMvpBox { border: 1px solid #D9B86C66; background: #211D15; border-radius: 7px; }"
+                )
+                mlay = QHBoxLayout(mvp_box)
+                mlay.setContentsMargins(7, 4, 7, 4)
+                champ_html = f"<span style='color:{COLORS['muted']};'>（{html.escape(best_champ)}）</span>" if best_champ else ""
+                mvp_lbl = QLabel(
+                    f"<span style='color:{COLORS['gold2']};font-weight:700;'>★ 最匹配</span> "
+                    f"<span style='color:{COLORS['text']};font-weight:700;'>{html.escape(best_name)}</span>"
+                    f"{champ_html}"
+                    f"<span style='color:{COLORS['muted']};'> · </span>"
+                    f"<span style='color:{COLORS['gold2']};font-weight:700;'>均 {float(best_avg):.1f}</span>"
+                    f"<span style='color:{COLORS['muted']};'> 总 {round(best_total)} </span>"
+                    f"<span style='color:{d_col};'>{html.escape(best_dlabel)}pp</span>"
+                )
+                mvp_lbl.setTextFormat(Qt.TextFormat.RichText)
+                mvp_lbl.setWordWrap(True)
+                mvp_lbl.setStyleSheet("font-size: 9.5px;")
+                mlay.addWidget(mvp_lbl, 1)
+                alay.addWidget(mvp_box)
+            self.content_layout.addWidget(aug_card)
+        elif aug_note:
+            aug_hint = _label(aug_note, "Muted", wrap=True)
+            aug_hint.setStyleSheet(f"font-size: 9px; color: {COLORS['muted']}; padding: 1px 4px;")
+            self.content_layout.addWidget(aug_hint)
+
+        aug_rarity_colors = {
+            "prismatic": "#B388FF",
+            "gold": "#E8C77A",
+            "silver": "#C5CFD9",
+        }
+
+        def render_mmr_team(title: str, team: dict[str, Any], *, is_enemy: bool) -> None:
+            players = team.get("players") or []
+            hidden = int(team.get("hidden_count") or 0)
+            avg_val = team.get("average_mmr")
+            valid_c = int(team.get("valid_count") or 0)
+            total_c = int(team.get("total_count") or 0)
+            sec_row = QHBoxLayout()
+            sec_row.setSpacing(4)
+            sec_row.addWidget(_label(title, "Section"))
+            avg_str = f"均值 {round(float(avg_val)):,}（{valid_c}/{total_c}）" if avg_val is not None else f"均值 --（{valid_c}/{total_c}）"
+            sec_row.addStretch(1)
+            albl = _label(avg_str, "Muted")
+            albl.setStyleSheet(f"font-size: 9.5px; color: {COLORS['red'] if is_enemy else COLORS['teal']}; font-weight: 600;")
+            sec_row.addWidget(albl)
+            self.content_layout.addLayout(sec_row)
+
+            if not players:
+                self.content_layout.addWidget(
+                    _label(
+                        "敌方身份尚未公开（不伪造数据），进入对局加载后自动读取。" if hidden else "暂无玩家数据。",
+                        "Muted",
+                        wrap=True,
+                    )
+                )
+                return
+
+            for p in players:
+                row_card = QFrame()
+                row_card.setObjectName("Row")
+                is_best_aug = bool(p.get("is_best_augment"))
+                if p.get("is_self"):
+                    row_card.setStyleSheet("QFrame#Row { border: 1px solid #D9B86C; background: #182334; border-radius: 9px; }")
+                elif is_best_aug:
+                    row_card.setStyleSheet("QFrame#Row { border: 1px solid #D9B86C99; background: #1B2130; border-radius: 9px; }")
+                rlay = QVBoxLayout(row_card)
+                rlay.setContentsMargins(7, 5, 7, 5)
+                rlay.setSpacing(2)
+
+                # Line 1: avatar + Game ID (elided) + [我] + [★最匹配] + MMR score
+                top = QHBoxLayout()
+                top.setSpacing(5)
+                cname = str(p.get("champion_name") or "")
+                top.addWidget(_avatar(cname or str(p.get("display_name") or "?"), "T0" if (p.get("is_self") or is_best_aug) else "T2", 22))
+                display_id = str(p.get("display_name") or p.get("riot_id") or p.get("summoner_name") or "未知玩家")
+                id_lbl = ElideLabel(display_id)
+                id_lbl.setStyleSheet("font-size: 11px; font-weight: 700;")
+                id_lbl.setToolTip(f"{display_id}\n点击复制 ID")
+                id_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+                id_lbl.mousePressEvent = (lambda _ev, rid=display_id: self._copy_riot_id(rid))  # type: ignore[method-assign]
+                top.addWidget(id_lbl, 1)
+                if p.get("is_self"):
+                    top.addWidget(_chip("我", COLORS["gold2"]))
+                if is_best_aug:
+                    top.addWidget(_chip("★最匹配", COLORS["gold2"]))
+                mmr_val = p.get("mmr")
+                counts = bool(p.get("counts_for_average"))
+                score_text = f"{int(mmr_val):,}" if (counts and mmr_val is not None) else "--"
+                score_lbl = QLabel(score_text)
+                score_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                score_lbl.setStyleSheet(
+                    f"font-size: 14px; font-weight: 700; color: {self._mmr_color(mmr_val if counts else None)};"
+                )
+                top.addWidget(score_lbl)
+                rlay.addLayout(top)
+
+                # Line 2: Champion · Rank · Mayhem WR/Games + status/confidence chip
+                bot = QHBoxLayout()
+                bot.setSpacing(4)
+                status = str(p.get("status") or "pending")
+                rank_text = str(p.get("rank_label") or "无排位")
+                games = int(p.get("mayhem_games") or 0)
+                wr_lbl = str(p.get("mayhem_win_rate_label") or "--")
+                parts = []
+                if cname:
+                    parts.append(cname)
+                if rank_text and rank_text != "--":
+                    parts.append(rank_text)
+                if counts and games > 0:
+                    parts.append(f"{wr_lbl}·{games}场")
+                elif status == "hidden":
+                    parts.append("战绩隐藏")
+                elif status == "no_sample":
+                    parts.append("无海斗样本")
+                elif status == "pending":
+                    parts.append("查询中…")
+                elif status == "error":
+                    parts.append(str(p.get("status_label") or "查询失败"))
+                elif status == "unrevealed":
+                    parts.append(str(p.get("status_label") or "未关联身份"))
+                detail_text = " · ".join(parts) if parts else "--"
+                detail_lbl = ElideLabel(detail_text)
+                detail_lbl.setStyleSheet(f"font-size: 9px; color: {COLORS['muted']};")
+                bot.addWidget(detail_lbl, 1)
+
+                tooltip_lines: list[str] = []
+                if counts:
+                    conf = str(p.get("confidence") or "low")
+                    conf_map = {"high": ("高", COLORS["green"]), "medium": ("中", COLORS["teal"]), "low": ("低", COLORS["gold2"])}
+                    c_text, c_col = conf_map.get(conf, ("低", COLORS["muted"]))
+                    if p.get("mmr_low") is not None and p.get("mmr_high") is not None:
+                        tooltip_lines.append(
+                            f"{display_id}\n估算：{int(mmr_val):,}（区间 {int(p['mmr_low']):,}–{int(p['mmr_high']):,}）\n"
+                            f"段位：{rank_text}（锚点 {p.get('rank_anchor', 1500)}）\n"
+                            f"近 {games} 场海斗：{p.get('mayhem_wins', 0)}胜 {p.get('mayhem_losses', 0)}负（{wr_lbl}）"
+                        )
+                    bot.addWidget(_chip(c_text, c_col))
+                elif status == "hidden":
+                    bot.addWidget(_chip("隐藏", COLORS["red"]))
+                elif status == "no_sample":
+                    bot.addWidget(_chip("无样本", COLORS["muted"]))
+                elif status == "error":
+                    bot.addWidget(_chip("失败", COLORS["red"]))
+                rlay.addLayout(bot)
+
+                # Line 3: Current-match revealed augments (rarity colored) + total/avg score
+                p_augs = p.get("augments") or []
+                if p_augs:
+                    aug_row = QHBoxLayout()
+                    aug_row.setSpacing(5)
+                    aug_parts = []
+                    tip_augs = []
+                    for aug in p_augs:
+                        ararity = str(aug.get("rarity") or "gold")
+                        acol = aug_rarity_colors.get(ararity, "#E8C77A")
+                        aname = str(aug.get("name") or "")
+                        aug_parts.append(f"<span style='color:{acol};'>{html.escape(aname)}</span>")
+                        atier = str(aug.get("tier") or "--")
+                        ascore = float(aug.get("score") or 0.0)
+                        adelta = str(aug.get("delta_label") or "±0.0")
+                        alabel = str(aug.get("rarity_label") or "黄金")
+                        tip_augs.append(f"· [{alabel}] {aname} · {atier} · {ascore:.1f}分（{adelta}pp）")
+                    sep = "<span style='color:#5B708E;'> · </span>"
+                    aug_lbl = QLabel(sep.join(aug_parts))
+                    aug_lbl.setTextFormat(Qt.TextFormat.RichText)
+                    aug_lbl.setWordWrap(True)
+                    aug_lbl.setStyleSheet("font-size: 9px;")
+                    aug_row.addWidget(aug_lbl, 1)
+
+                    a_tot = float(p.get("augment_total_score") or 0.0)
+                    a_avg = p.get("augment_avg_score")
+                    a_score_txt = f"总{round(a_tot)}·均{float(a_avg):.1f}" if a_avg is not None else f"总{round(a_tot)}"
+                    a_score_lbl = QLabel(a_score_txt)
+                    a_score_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+                    a_score_lbl.setStyleSheet(
+                        f"font-size: 9px; font-weight: 700; color: {COLORS['gold2'] if is_best_aug else COLORS['text']};"
+                    )
+                    aug_row.addWidget(a_score_lbl)
+                    rlay.addLayout(aug_row)
+
+                    a_dlabel = str(p.get("augment_delta_label") or "±0.0")
+                    a_rank = int(p.get("augment_rank") or 0)
+                    rank_tag = f"第 {a_rank} 名 · " if a_rank > 0 else ""
+                    tooltip_lines.append(
+                        f"海克斯总评：{rank_tag}总 {a_tot:.1f} · 均 {float(a_avg or 0.0):.1f}（{a_dlabel}pp）\n"
+                        + "\n".join(tip_augs)
+                    )
+
+                if tooltip_lines:
+                    row_card.setToolTip("\n\n".join(tooltip_lines))
+                self.content_layout.addWidget(row_card)
+
+            if is_enemy and hidden > 0:
+                self.content_layout.addWidget(
+                    _label(f"另有 {hidden} 位敌方未公开，不计入均值。", "Muted", wrap=True)
+                )
+
+        render_mmr_team("敌方隐藏分", enemy_team, is_enemy=True)
+        render_mmr_team("己方隐藏分", my_team, is_enemy=False)
+
     def _item_section(self, title: str, items: list[dict[str, Any]]) -> None:
         self.content_layout.addWidget(_label(title, "Section"))
         row = QHBoxLayout()
@@ -1898,6 +2533,8 @@ class ApiClient(QWidget):
     snapshot_ready = Signal(dict)
     snapshot_failed = Signal(str)
     live_ready = Signal(dict)
+    mmr_ready = Signal(dict)
+    mmr_failed = Signal(str)
     scan_ready = Signal(dict)
     scan_failed = Signal(str)
     champion_ready = Signal(dict)
@@ -1909,6 +2546,7 @@ class ApiClient(QWidget):
         self.manager = QNetworkAccessManager(self)
         self._snapshot_pending = False
         self._live_pending = False
+        self._mmr_pending = False
         self._scan_pending = False
 
     def _request(self, path: str, method: str = "get", body: dict[str, Any] | None = None) -> QNetworkReply:
@@ -1956,6 +2594,28 @@ class ApiClient(QWidget):
                 self.live_ready.emit(data)
         except Exception:
             pass
+        finally:
+            reply.deleteLater()
+
+    def get_mmr(self, *, refresh: bool = False) -> None:
+        if self._mmr_pending:
+            return
+        self._mmr_pending = True
+        if refresh:
+            reply = self._request("/mmr/refresh", "post", {})
+        else:
+            reply = self._request("/mmr")
+        reply.finished.connect(lambda: self._mmr_done(reply))
+
+    def _mmr_done(self, reply: QNetworkReply) -> None:
+        self._mmr_pending = False
+        try:
+            data = json.loads(bytes(reply.readAll()).decode("utf-8") or "{}")
+            if reply.error() != QNetworkReply.NetworkError.NoError and not data:
+                raise RuntimeError(reply.errorString() or "隐藏分接口不可达")
+            self.mmr_ready.emit(data)
+        except Exception as exc:
+            self.mmr_failed.emit(str(exc))
         finally:
             reply.deleteLater()
 
@@ -2025,7 +2685,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api", default="http://127.0.0.1:8123")
     parser.add_argument("--pid-file", default="")
     parser.add_argument("--expanded", action="store_true")
-    parser.add_argument("--tab", choices=("champ", "augment", "build", "live"), default="champ")
+    parser.add_argument("--tab", choices=("champ", "augment", "build", "live", "mmr"), default="champ")
     parser.add_argument("--screenshot", default="")
     parser.add_argument("--quit-after", type=float, default=0.0)
     args = parser.parse_args(argv)

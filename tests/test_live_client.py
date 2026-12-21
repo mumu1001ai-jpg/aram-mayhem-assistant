@@ -432,3 +432,104 @@ def test_parse_live_game_extracts_latest_self_death_event(matcher: StatsMatcher)
     assert len(snap.last_death_event.assister_names) == 1
 
 
+def test_parse_augments_list_slots_active_fallback_and_dedup(matcher: StatsMatcher) -> None:
+    def exact_lookup(name: str):
+        champ = matcher.champion_matcher.by_exact(name)
+        return (champ.id, champ.name) if champ else None
+
+    aug_table = {
+        3081: (3081, "命运之武器", "prismatic"),
+        1030: (1030, "歌利亚巨人", "gold"),
+        2001: (2001, "测试银色", "silver"),
+    }
+
+    def aug_lookup(raw):
+        if isinstance(raw, int) or (isinstance(raw, str) and raw.isdigit()):
+            return aug_table.get(int(raw))
+        if raw == "歌利亚巨人":
+            return aug_table[1030]
+        return None
+
+    payload = _sample_allgamedata()
+    # Self has augments only on activePlayer (fallback test)
+    payload["activePlayer"]["augments"] = [
+        {"id": 3081, "displayName": "命运之武器", "rarity": "kPrismatic"},
+        "歌利亚巨人",
+    ]
+    # Ally has overlapping list + playerAugment1 (dedup test)
+    payload["allPlayers"][1]["augments"] = [{"id": 3081, "rarity": "Prismatic"}]
+    payload["allPlayers"][1]["playerAugment1"] = 3081
+    payload["allPlayers"][1]["playerAugment2"] = 2001
+    # Enemy has NO augment fields -> empty tuple (never fabricated)
+
+    snap = parse_live_game(payload, champion_lookup=exact_lookup, augment_lookup=aug_lookup)
+    assert snap.self_player is not None
+    assert [(a.id, a.name, a.rarity) for a in snap.self_player.augments] == [
+        (3081, "命运之武器", "prismatic"),
+        (1030, "歌利亚巨人", "gold"),
+    ]
+    ally = next(p for p in snap.my_team.players if not p.is_self)
+    assert [(a.id, a.name, a.rarity) for a in ally.augments] == [
+        (3081, "命运之武器", "prismatic"),
+        (2001, "测试银色", "silver"),
+    ]
+    assert snap.enemy_team.players[0].augments == ()
+
+
+def test_mmr_roster_preserves_augments_from_live_and_lcu() -> None:
+    from src.lcu.mmr_roster import build_mmr_roster
+
+    aug_table = {
+        3081: (3081, "命运之武器", "prismatic"),
+        1030: (1030, "歌利亚巨人", "gold"),
+    }
+    live = parse_live_game(
+        {
+            **_sample_allgamedata(),
+            "allPlayers": [
+                {**_sample_allgamedata()["allPlayers"][0], "playerAugment1": 3081},
+                _sample_allgamedata()["allPlayers"][1],
+                _sample_allgamedata()["allPlayers"][2],
+            ],
+        },
+        augment_lookup=lambda k: aug_table.get(int(k)) if isinstance(k, int) else None,
+    )
+    gameflow = {
+        "gameData": {
+            "gameMode": "KIWI",
+            "gameId": 12345,
+            "queue": {"id": 2400},
+            "teamOne": [
+                {"puuid": "p-self", "riotId": "DemoPlayer#CN1", "championId": 157, "playerAugment1": 1030},
+                {"puuid": "p-ally", "riotId": "Ally1#CN1", "championId": 103, "playerAugment1": 1030},
+            ],
+            "teamTwo": [
+                {"puuid": "p-en", "riotId": "Enemy1#CN1", "championId": 1},
+            ],
+        }
+    }
+    roster = build_mmr_roster(
+        gameflow,
+        None,
+        live,
+        phase="InProgress",
+        self_puuid="p-self",
+        augment_lookup=lambda k: aug_table.get(int(k)) if isinstance(k, int) else None,
+    )
+    # Live player's augments win for self; LCU augments fill ally when live omits them.
+    assert roster.my_team[0].augments[0].id == 3081
+    assert roster.my_team[1].augments[0].id == 1030
+    assert roster.enemy_team[0].augments == ()
+    # Loading fallback also preserves LCU augments.
+    loading_roster = build_mmr_roster(
+        gameflow,
+        None,
+        None,
+        phase="GameStart",
+        self_puuid="p-self",
+        augment_lookup=lambda k: aug_table.get(int(k)) if isinstance(k, int) else None,
+    )
+    assert loading_roster.my_team[0].augments[0].id == 1030
+
+
+
