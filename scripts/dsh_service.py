@@ -88,7 +88,7 @@ from src.mmr.service import MMRTracker
 
 log = logging.getLogger("aram-dsh-service")
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 IN_GAME_PHASES = {"GameStart", "InProgress", "Reconnect"}
 _IDLE_PHASES = {"None", "Lobby", "Matchmaking", "EndOfGame", "WaitingForStats"}
 

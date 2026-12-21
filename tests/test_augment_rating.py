@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -178,7 +179,8 @@ def test_enrich_match_mmr_scores_ranks_and_crowns_mvp(tmp_path: Path) -> None:
         assert full_out.augment_status == "ok"
 
         payload = _match_mmr_json(full_out)
-        assert VERSION == "0.8.1"
+        package_version = json.loads((SEED_PATH.parents[1] / "package.json").read_text(encoding="utf-8"))["version"]
+        assert VERSION == package_version
         assert payload["augment_status"] == "ok"
         assert payload["augment_best_key"] == "p1"
         assert payload["augment_best_delta_label"]

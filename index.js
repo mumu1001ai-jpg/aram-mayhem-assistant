@@ -316,6 +316,16 @@ export function apply(ctx, config = {}) {
   }
 
   /**
+   * DSH 0.3 moved route admission into WebServer's `auth` policy (the
+   * default is required). Older DSH releases expose this helper instead, so
+   * keep it as a guarded compatibility path rather than calling it blindly.
+   */
+  function legacyConnectionRejection(req) {
+    const check = ctx.connection?.requestRejection
+    return typeof check === 'function' ? check.call(ctx.connection, req) : undefined
+  }
+
+  /**
    * Relay page requests through DSH's own origin.  Electron loads the SPA as
    * app://app and file:// pages have an opaque origin, so a direct fetch to
    * 127.0.0.1 can be rejected by CORS/PNA even when the service is healthy.
@@ -323,7 +333,7 @@ export function apply(ctx, config = {}) {
    */
   async function proxy(req, res) {
     try {
-      const rejection = ctx.connection.requestRejection(req)
+      const rejection = legacyConnectionRejection(req)
       if (rejection !== undefined) {
         res.statusCode = rejection
         res.setHeader('Content-Type', 'application/json; charset=utf-8')
@@ -381,7 +391,7 @@ export function apply(ctx, config = {}) {
       res.end(JSON.stringify(payload))
     }
     try {
-      const rejection = ctx.connection.requestRejection(req)
+      const rejection = legacyConnectionRejection(req)
       if (rejection !== undefined) {
         return send(rejection, {
           ok: false,
@@ -691,6 +701,7 @@ export function apply(ctx, config = {}) {
     () => ctx.webServer.register({
       kind: 'prefix',
       path: '/aram-api',
+      auth: 'required',
       handler: proxy,
     }),
     'aram-mayhem: local service proxy',
@@ -700,6 +711,7 @@ export function apply(ctx, config = {}) {
     () => ctx.webServer.register({
       kind: 'prefix',
       path: '/aram-control',
+      auth: 'required',
       handler: control,
     }),
     'aram-mayhem: service control',
