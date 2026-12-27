@@ -93,3 +93,93 @@ def test_build_mmr_roster_champ_select_never_fabricates_hidden_enemies() -> None
     assert roster.my_team[1].is_self is True
     assert roster.enemy_team == ()
     assert roster.enemy_hidden_count == 5
+
+
+def test_build_mmr_roster_normalizes_whitespace_around_tag() -> None:
+    gameflow = {
+        "gameData": {
+            "gameId": 1001,
+            "gameMode": "KIWI",
+            "queue": {"id": 2400},
+            "teamOne": [{"puuid": "p-space", "riotId": "国服玩家#88888", "championId": 157}],
+            "teamTwo": [],
+        }
+    }
+    live = LiveGameSnapshot(
+        available=True,
+        in_game=True,
+        source="live_client",
+        game_mode="KIWI",
+        my_team=TeamSnapshot(
+            team_id="ORDER",
+            is_enemy=False,
+            players=(PlayerSnapshot(champion_id=157, champion_name="亚索", riot_id="国服玩家\u3000# 88888", team="ORDER", is_self=True),),
+        ),
+    )
+    roster = build_mmr_roster(gameflow, None, live, phase="InProgress", self_puuid="p-space")
+    assert roster.my_team[0].puuid == "p-space"
+
+
+def test_roster_signature_ignores_champion_rerolls_and_pairs_last_unmatched() -> None:
+    # 1) Champion swap in ChampSelect must NOT change signature (keeps in-flight MMR lookups alive).
+    cs1 = {
+        "localPlayerCellId": 0,
+        "myTeam": [
+            {"cellId": 0, "puuid": "p1", "gameName": "甲", "tagLine": "1", "championId": 157},
+            {"cellId": 1, "puuid": "p2", "gameName": "乙", "tagLine": "1", "championId": 103},
+        ],
+        "theirTeam": [],
+    }
+    cs2 = {
+        "localPlayerCellId": 0,
+        "myTeam": [
+            {"cellId": 0, "puuid": "p1", "gameName": "甲", "tagLine": "1", "championId": 266},
+            {"cellId": 1, "puuid": "p2", "gameName": "乙", "tagLine": "1", "championId": 54},
+        ],
+        "theirTeam": [],
+    }
+    r1 = build_mmr_roster(None, cs1, None, phase="ChampSelect", self_puuid="p1")
+    r2 = build_mmr_roster(None, cs2, None, phase="ChampSelect", self_puuid="p1")
+    assert r1.signature == r2.signature
+
+    # 2) Same-team elimination matches the remaining player even if gameflow omitted name & championId=0.
+    gameflow = {
+        "gameData": {
+            "gameId": 8080,
+            "gameMode": "KIWI",
+            "queue": {"id": 2400},
+            "teamOne": [
+                {"puuid": "a1", "riotId": "已知#1", "championId": 157},
+                {"puuid": "a2", "championId": 0},
+            ],
+            "teamTwo": [
+                {"puuid": "e1", "riotId": "敌1#1", "championId": 103},
+                {"puuid": "e2", "championId": 0},
+            ],
+        }
+    }
+    live = LiveGameSnapshot(
+        available=True,
+        in_game=True,
+        source="live_client",
+        game_mode="KIWI",
+        my_team=TeamSnapshot(
+            team_id="ORDER",
+            is_enemy=False,
+            players=(
+                PlayerSnapshot(champion_id=157, champion_name="亚索", riot_id="已知#1", team="ORDER", is_self=True),
+                PlayerSnapshot(champion_id=54, champion_name="墨菲特", riot_id="无名队友#2", team="ORDER"),
+            ),
+        ),
+        enemy_team=TeamSnapshot(
+            team_id="CHAOS",
+            is_enemy=True,
+            players=(
+                PlayerSnapshot(champion_id=103, champion_name="阿狸", riot_id="敌1#1", team="CHAOS", is_enemy=True),
+                PlayerSnapshot(champion_id=1, champion_name="安妮", riot_id="无名对手#2", team="CHAOS", is_enemy=True),
+            ),
+        ),
+    )
+    merged = build_mmr_roster(gameflow, None, live, phase="InProgress", self_puuid="a1")
+    assert [m.puuid for m in merged.my_team] == ["a1", "a2"]
+    assert [m.puuid for m in merged.enemy_team] == ["e1", "e2"]

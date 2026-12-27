@@ -148,3 +148,56 @@ def test_queue_info_modes() -> None:
     assert QueueInfo(queue_id=450, queue_name="ARAM").is_aram
     assert QueueInfo(queue_id=2400, game_mode="KIWI").is_mayhem
     assert not QueueInfo(queue_id=420, queue_name="排位赛").is_aram
+
+
+def test_lcu_client_bypasses_system_proxy_and_discovers_near_game_exe(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    from src.lcu.connector import LCUClient, LCUCredentials
+
+    client = LCUClient(LCUCredentials(port=55555, token="tok"))
+    try:
+        assert client._session.trust_env is False
+    finally:
+        client.close()
+
+    # Elevated League of Legends.exe -> locates sibling LeagueClient/lockfile without needing cmdline
+    game_exe = tmp_path / "CustomWeGame" / "Game" / "League of Legends.exe"
+    game_exe.parent.mkdir(parents=True)
+    game_exe.write_bytes(b"")
+    lockfile = tmp_path / "CustomWeGame" / "LeagueClient" / "lockfile"
+    lockfile.parent.mkdir(parents=True)
+    lockfile.write_text("LeagueClient:88:61234:near-exe-token:https", encoding="utf-8")
+
+    found_paths = LCUConnector._lockfiles_near_exe(game_exe)
+    assert lockfile.resolve() in found_paths
+
+    # Newest lockfile is prioritized ahead of stale leftovers
+    stale_root = tmp_path / "roots"
+    old_lf = stale_root / "A" / "lockfile"
+    new_lf = stale_root / "B" / "lockfile"
+    old_lf.parent.mkdir(parents=True)
+    new_lf.parent.mkdir(parents=True)
+    old_lf.write_text("LeagueClient:1:11111:old:https", encoding="utf-8")
+    new_lf.write_text("LeagueClient:2:22222:new:https", encoding="utf-8")
+    os.utime(old_lf, (1000, 1000))
+    os.utime(new_lf, (2000, 2000))
+    monkeypatch.setattr(LCUConnector, "_lockfile_roots", staticmethod(lambda: [stale_root]))
+    ordered = LCUConnector._from_common_lockfiles()
+    assert [c.port for c in ordered[:2]] == [22222, 11111]
+
+    # Negative-discovery cooldown avoids repeated all-drive scans on rapid polls
+    scan_calls = {"n": 0}
+
+    def fake_procs():
+        scan_calls["n"] += 1
+        return []
+
+    monkeypatch.setattr(LCUConnector, "_from_processes", staticmethod(fake_procs))
+    monkeypatch.setattr(LCUConnector, "_from_common_lockfiles", staticmethod(list))
+    conn = LCUConnector()
+    assert conn.find() is None
+    assert conn.find() is None
+    assert scan_calls["n"] == 1
+    assert conn.find(force=True) is None
+    assert scan_calls["n"] == 2

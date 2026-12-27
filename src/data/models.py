@@ -307,6 +307,7 @@ class PlayerAugmentRating:
     delta: float = 0.0
     games: int = 0
     has_champion_sample: bool = False
+    source: str = ""  # live_client | scoreboard_cv | manual | match_history
 
 
 @dataclass(frozen=True)
@@ -393,6 +394,7 @@ class LiveGameSnapshot:
     enemy_team: TeamSnapshot = field(default_factory=lambda: TeamSnapshot(team_id="ENEMY", is_enemy=True))
     last_death_event: DeathEventSummary | None = None
     death_recap_ocr: DeathDamageProfile | None = None
+    augment_schema_keys: tuple[str, ...] = ()
     updated_at: float = 0.0
     stale: bool = False
     error: str = ""
@@ -521,6 +523,7 @@ class PlayerMMR:
     source: str = "lcu_local"
     updated_at: float = 0.0
     error: str = ""
+    diagnostic: str = ""
     # Current-match augment evaluation (ARAM: Mayhem)
     augments: tuple[PlayerAugmentRating, ...] = ()
     augment_total_score: float = 0.0
@@ -531,7 +534,7 @@ class PlayerMMR:
 
     @property
     def counts_for_average(self) -> bool:
-        return self.mmr is not None and self.status in ("ok", "cached")
+        return self.mmr is not None and self.status in ("ok", "cached", "hidden")
 
 
 @dataclass(frozen=True)
@@ -571,6 +574,10 @@ class MatchMMRSnapshot:
     augment_best_avg: float | None = None
     augment_best_delta: float = 0.0
     augment_note: str = ""
+    augment_sources: tuple[str, ...] = ()
+    augment_icon_count: int = 0
+    augment_schema_keys: tuple[str, ...] = ()
+    augment_postgame_available: bool = False
     progress_done: int = 0
     progress_total: int = 0
     loading: bool = False

@@ -1184,8 +1184,8 @@ window.__ModuleLoader__.load({
             h('div', { style: S.sub }, `ARAM: Mayhem · ${meta.patch || '--'} · ${meta.source || '本地数据'}`)),
           h('div', { style: { ...S.row, gap: 7, flexWrap: 'wrap', justifyContent: 'flex-end' } },
             h(Chip, { tone: 'gold' }, `数据 ${meta.patch || '--'}`),
-            h(Chip, { tone: lcu.connected ? 'green' : 'normal', title: lcu.error || undefined },
-              `LCU ${lcu.connected ? '已连接' : '未连接'}`),
+            h(Chip, { tone: (lcu.connected || lcu.live_connected) ? 'green' : 'normal', title: lcu.error || undefined },
+              lcu.connected ? 'LCU 已连接' : (lcu.live_connected ? '对局实时已连接' : 'LCU 未连接')),
             h(Chip, null, phaseLabel),
             h('button', {
               type: 'button',

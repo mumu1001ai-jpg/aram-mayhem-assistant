@@ -132,11 +132,15 @@ def test_estimate_player_mmr_scales_shrinks_and_handles_hidden_or_zero_samples()
 
     hidden = estimate_player_mmr(unranked, (), is_hidden=True)
     assert hidden["status"] == "hidden"
-    assert hidden["mmr"] is None
+    assert hidden["mmr"] == 1500
+    assert hidden["confidence"] == "low"
+    assert "默认1500" in hidden["status_label"]
 
-    no_sample = estimate_player_mmr(unranked, (), is_hidden=False)
+    no_sample = estimate_player_mmr(unranked, (), is_hidden=False, scanned_games=20)
     assert no_sample["status"] == "no_sample"
     assert no_sample["mmr"] is None
+    assert "近20场无海斗" in no_sample["status_label"]
+    assert no_sample["diagnostic"]
 
     # Tiny sample 2W-0L must NOT spike absurdly high
     two_wins = [MayhemMatchRecord(game_id=i, created_ms=i * 1000, duration_s=800, win=True) for i in (2, 1)]
@@ -169,11 +173,11 @@ def test_estimate_player_mmr_scales_shrinks_and_handles_hidden_or_zero_samples()
     assert 1950 <= est_em["mmr"] <= 2070
 
 
-def test_team_arithmetic_average_excludes_hidden_and_no_sample_players() -> None:
+def test_team_arithmetic_average_includes_hidden_default_and_excludes_no_sample() -> None:
     my_players = [
         PlayerMMR(key="a1", display_name="P1#1", mmr=1800, status="ok", is_self=True),
         PlayerMMR(key="a2", display_name="P2#1", mmr=1600, status="cached"),
-        PlayerMMR(key="a3", display_name="P3#1", mmr=None, status="hidden"),
+        PlayerMMR(key="a3", display_name="P3#1", mmr=1500, status="hidden"),
         PlayerMMR(key="a4", display_name="P4#1", mmr=None, status="no_sample"),
         PlayerMMR(key="a5", display_name="P5#1", mmr=None, status="error"),
     ]
@@ -184,11 +188,11 @@ def test_team_arithmetic_average_excludes_hidden_and_no_sample_players() -> None
     my_team = summarize_team_mmr("ORDER", my_players, is_enemy=False)
     enemy_team = summarize_team_mmr("CHAOS", enemy_players, is_enemy=True, hidden_count=3)
 
-    # Strictly arithmetic mean over valid entries only: (1800 + 1600) / 2 = 1700.0
-    assert my_team.average_mmr == 1700.0
-    assert my_team.valid_count == 2
+    # Hidden defaults to 1500 and counts in team average: (1800 + 1600 + 1500) / 3 = 1633.3
+    assert my_team.average_mmr == 1633.3
+    assert my_team.valid_count == 3
     assert my_team.total_count == 5
-    # Valid players sorted descending above hidden/no_sample/error
+    # Valid ok/cached players sorted descending above hidden/no_sample/error
     assert [p.key for p in my_team.players[:2]] == ["a1", "a2"]
 
     assert enemy_team.average_mmr == 1600.0
@@ -196,11 +200,52 @@ def test_team_arithmetic_average_excludes_hidden_and_no_sample_players() -> None
     assert enemy_team.total_count == 5
 
     diff, label = compute_balance(my_team, enemy_team)
-    assert diff == 100.0
-    assert label == "我方小优"
+    assert diff == 33.3
+    assert label == "势均力敌"
 
     empty_team = summarize_team_mmr("CHAOS", [], is_enemy=True, hidden_count=5)
     assert empty_team.average_mmr is None
     diff2, label2 = compute_balance(my_team, empty_team)
     assert diff2 is None
     assert label2 == "样本不足"
+
+
+def test_extract_mayhem_matches_falls_back_to_summoner_id_and_riot_id() -> None:
+    payload = {
+        "games": {
+            "games": [
+                {
+                    "gameId": 201,
+                    "queueId": 2400,
+                    "gameMode": "KIWI",
+                    "gameDuration": 720,
+                    "participantIdentities": [
+                        {"participantId": 1, "player": {"summonerId": 999, "gameName": "Other", "tagLine": "1"}},
+                        {"participantId": 5, "player": {"summonerId": 12345, "gameName": "Alice", "tagLine": "CN1"}},
+                    ],
+                    "participants": [
+                        {"participantId": 1, "stats": {"win": False}},
+                        {"participantId": 5, "stats": {"win": True}},
+                    ],
+                },
+                {
+                    "gameId": 202,
+                    "queueId": 2400,
+                    "gameMode": "KIWI",
+                    "gameDuration": 800,
+                    "participantIdentities": [
+                        {"participantId": 2, "player": {"gameName": "Alice", "tagLine": "CN1"}},
+                        {"participantId": 3, "player": {"gameName": "Bob", "tagLine": "CN1"}},
+                    ],
+                    "participants": [
+                        {"participantId": 2, "stats": {"win": False}},
+                        {"participantId": 3, "stats": {"win": True}},
+                    ],
+                },
+            ]
+        }
+    }
+    matches = extract_mayhem_matches(payload, puuid="missing-in-payload", summoner_id=12345, riot_id="Alice#CN1")
+    assert [m.game_id for m in matches] == [202, 201]
+    assert matches[0].win is False
+    assert matches[1].win is True

@@ -78,6 +78,7 @@
     "base_mmr": 1500,
     "concurrency": 2,
     "request_interval": 0.15,
-    "refresh_cooldown_seconds": 10.0
+    "refresh_cooldown_seconds": 10.0,
+    "auto_scan_tab": true
   }
 }

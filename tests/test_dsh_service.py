@@ -103,3 +103,71 @@ def test_service_live_http_endpoints(tmp_path: Path, sample_dataset: dict) -> No
         server.server_close()
         service.live_reader.close()
         service.repo.close()
+
+
+def test_service_absorbs_single_lcu_timeout_and_uses_live_2999_when_lcu_closed(
+    tmp_path: Path, sample_dataset: dict
+) -> None:
+    from unittest.mock import MagicMock
+
+    from src.data.models import LiveGameSnapshot, PlayerSnapshot, TeamSnapshot
+    from src.lcu.connector import LCUCredentials, LCUError
+
+    seed = tmp_path / "seed.json"
+    seed.write_text(json.dumps(sample_dataset, ensure_ascii=False), encoding="utf-8")
+    service = AramService(tmp_path, seed_path=seed, db_path=tmp_path / "cache" / "stats.sqlite3")
+    try:
+        # 1) Active LCU client is reused without re-scanning, and 1 transient timeout does not drop it.
+        fake_client = MagicMock()
+        fake_client.credentials = LCUCredentials(port=61234, token="tok")
+        fake_client.phase.return_value = "InProgress"
+        fake_client.gameflow_session.return_value = {"gameData": {"gameMode": "KIWI", "queue": {"id": 2400}}}
+        service._client = fake_client
+        service._client_key = (61234, "tok")
+        service._summoner_name = "测试玩家"
+
+        s1 = service._lcu_snapshot()
+        assert s1["connected"] is True
+        assert s1["phase"] == "InProgress"
+
+        fake_client.phase.side_effect = LCUError("Read timed out")
+        s2 = service._lcu_snapshot()
+        # First transient timeout absorbed -> still connected!
+        assert s2["connected"] is True
+        assert service._client is fake_client
+
+        # Second consecutive timeout drops cleanly.
+        s3 = service._lcu_snapshot()
+        assert s3["connected"] is False
+        assert service._client is None
+
+        # 2) Even when LCU client closed during game, live 2999 reports live_connected & in_game!
+        service.connector.find = lambda **kw: None  # type: ignore[method-assign]
+        live_snap = LiveGameSnapshot(
+            available=True,
+            in_game=True,
+            source="live_client",
+            game_mode="KIWI",
+            self_player=PlayerSnapshot(
+                champion_id=157,
+                champion_name="亚索",
+                riot_id="局内玩家#CN1",
+                team="ORDER",
+                is_self=True,
+            ),
+            my_team=TeamSnapshot(team_id="ORDER", is_enemy=False),
+            enemy_team=TeamSnapshot(team_id="CHAOS", is_enemy=True),
+        )
+        service._live_probe = lambda: live_snap  # type: ignore[method-assign]
+        snap = service.snapshot()
+        assert snap["lcu"]["connected"] is False
+        assert snap["lcu"]["live_connected"] is True
+        assert snap["lcu"]["in_game"] is True
+        assert snap["lcu"]["phase"] == "InProgress"
+        assert snap["lcu"]["is_mayhem"] is True
+        assert snap["lcu"]["summoner"] == "局内玩家#CN1"
+        assert snap["my_champion"]["champion"]["id"] == 157
+    finally:
+        service.live_reader.close()
+        service.mmr_tracker.close()
+        service.repo.close()

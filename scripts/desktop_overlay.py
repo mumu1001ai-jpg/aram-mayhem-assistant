@@ -37,6 +37,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QColor,
+    QCursor,
     QFont,
     QIcon,
     QLinearGradient,
@@ -49,6 +50,7 @@ from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequ
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QComboBox,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -97,6 +99,205 @@ _WM_KEYDOWN = 0x0100
 _WM_KEYUP = 0x0101
 _WM_SYSKEYDOWN = 0x0104
 _WM_SYSKEYUP = 0x0105
+_WM_MOUSEACTIVATE = 0x0021
+_MA_NOACTIVATE = 3
+
+_GAME_WINDOW_CLASSES = frozenset({"RiotWindowClass", "RiotWindowClassGame"})
+_GAME_WINDOW_TITLES = frozenset(
+    {
+        "league of legends",
+        "league of legends (tm) client",
+        "英雄联盟",
+        "英雄联盟客户端",
+    }
+)
+
+
+def _configure_win32_user32() -> Any:
+    if os.name != "nt":
+        return None
+    u = ctypes.windll.user32
+    k = ctypes.windll.kernel32
+    if not getattr(u, "_aram_typed", False):
+        try:
+            u.GetForegroundWindow.argtypes = []
+            u.GetForegroundWindow.restype = wintypes.HWND
+            u.IsWindowVisible.argtypes = [wintypes.HWND]
+            u.IsWindowVisible.restype = wintypes.BOOL
+            u.IsIconic.argtypes = [wintypes.HWND]
+            u.IsIconic.restype = wintypes.BOOL
+            u.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            u.GetClassNameW.restype = ctypes.c_int
+            u.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+            u.GetWindowTextLengthW.restype = ctypes.c_int
+            u.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+            u.GetWindowTextW.restype = ctypes.c_int
+            u.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+            u.GetClientRect.restype = wintypes.BOOL
+            u.BringWindowToTop.argtypes = [wintypes.HWND]
+            u.BringWindowToTop.restype = wintypes.BOOL
+            u.SetForegroundWindow.argtypes = [wintypes.HWND]
+            u.SetForegroundWindow.restype = wintypes.BOOL
+            u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+            u.GetAsyncKeyState.restype = ctypes.c_short
+            u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            u.GetWindowThreadProcessId.restype = wintypes.DWORD
+            k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k.OpenProcess.restype = wintypes.HANDLE
+            k.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                wintypes.LPWSTR,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.CloseHandle.restype = wintypes.BOOL
+            u._aram_typed = True
+        except AttributeError:
+            pass
+    return u
+
+
+def _hwnd_process_image(hwnd: int) -> str:
+    if os.name != "nt" or not hwnd:
+        return ""
+    try:
+        u = _configure_win32_user32()
+        k = ctypes.windll.kernel32
+        pid = wintypes.DWORD(0)
+        u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        handle = k.OpenProcess(0x1000, False, pid.value)
+        if not handle:
+            return ""
+        try:
+            size = wintypes.DWORD(512)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if k.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return buf.value.casefold()
+        finally:
+            k.CloseHandle(handle)
+    except OSError:
+        return ""
+    return ""
+
+
+def _is_lol_game_hwnd(hwnd: int) -> bool:
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        user32 = _configure_win32_user32()
+        cls_buf = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls_buf, 128)
+        cls_name = cls_buf.value
+        if cls_name == "RCLIENT":
+            return False
+        t_len = user32.GetWindowTextLengthW(hwnd)
+        title_buf = ctypes.create_unicode_buffer(t_len + 1)
+        user32.GetWindowTextW(hwnd, title_buf, t_len + 1)
+        lowered = title_buf.value.casefold().strip()
+        if "leagueclient" in lowered:
+            return False
+        proc_image = _hwnd_process_image(hwnd)
+        if "leagueclient" in proc_image:
+            return False
+        if cls_name in _GAME_WINDOW_CLASSES or proc_image.endswith("\\league of legends.exe"):
+            return True
+        return lowered in _GAME_WINDOW_TITLES and cls_name not in {
+            "Chrome_WidgetWin_1",
+            "MozillaWindowClass",
+        }
+    except OSError:
+        return False
+
+
+def _is_game_foreground() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        user32 = _configure_win32_user32()
+        fg = int(user32.GetForegroundWindow() or 0)
+        return _is_lol_game_hwnd(fg)
+    except OSError:
+        return False
+
+
+def _find_game_hwnd() -> int:
+    if os.name != "nt":
+        return 0
+    best_hwnd = 0
+    best_area = 0
+    user32 = _configure_win32_user32()
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def callback(hwnd: int, _lparam: int) -> bool:
+        nonlocal best_hwnd, best_area
+        try:
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            if not _is_lol_game_hwnd(int(hwnd)):
+                return True
+            rect = wintypes.RECT()
+            if user32.GetClientRect(hwnd, ctypes.byref(rect)):
+                area = max(0, int(rect.right - rect.left)) * max(0, int(rect.bottom - rect.top))
+                if area >= 640 * 480 and area > best_area:
+                    best_area = area
+                    best_hwnd = int(hwnd)
+        except OSError:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(enum_proc(callback), 0)
+    except OSError:
+        return 0
+    return best_hwnd
+
+
+def _focus_game_window() -> bool:
+    hwnd = _find_game_hwnd()
+    if not hwnd:
+        return False
+    try:
+        user32 = _configure_win32_user32()
+        user32.BringWindowToTop(hwnd)
+        return bool(user32.SetForegroundWindow(hwnd))
+    except OSError:
+        return False
+
+
+def _is_bare_tab_pressed() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        u = _configure_win32_user32()
+        if not (u.GetAsyncKeyState(0x09) & 0x8000):
+            return False
+        # Ignore Alt+Tab / Ctrl+Tab / Win+Tab so OS window switching never triggers a scan.
+        alt = bool(u.GetAsyncKeyState(0x12) & 0x8000)
+        ctrl = bool(u.GetAsyncKeyState(0x11) & 0x8000)
+        win = bool(u.GetAsyncKeyState(0x5B) & 0x8000) or bool(u.GetAsyncKeyState(0x5C) & 0x8000)
+        return not (alt or ctrl or win)
+    except OSError:
+        return False
+
+
+def _is_bare_o_pressed() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        u = _configure_win32_user32()
+        if not (u.GetAsyncKeyState(0x4F) & 0x8000):
+            return False
+        alt = bool(u.GetAsyncKeyState(0x12) & 0x8000)
+        ctrl = bool(u.GetAsyncKeyState(0x11) & 0x8000)
+        shift = bool(u.GetAsyncKeyState(0x10) & 0x8000)
+        win = bool(u.GetAsyncKeyState(0x5B) & 0x8000) or bool(u.GetAsyncKeyState(0x5C) & 0x8000)
+        return not (alt or ctrl or shift or win)
+    except OSError:
+        return False
 
 TIER_COLORS = {"T0": "#D9B86C", "T1": "#5BD2C0", "T2": "#7FA6D9", "T3": "#8895A8"}
 TIER_BG = {"T0": "#2A2315", "T1": "#112924", "T2": "#152238", "T3": "#1B2330"}
@@ -189,6 +390,14 @@ QPushButton#Link {{
 QLineEdit {{
   background: #101B2A; border: 1px solid #2A405E; border-radius: 7px;
   padding: 5px 8px; font-size: 11px; color: {COLORS["text"]};
+}}
+QComboBox {{
+  background: #101B2A; border: 1px solid #2A405E; border-radius: 7px;
+  padding: 4px 8px; font-size: 10.5px; color: {COLORS["text"]};
+}}
+QComboBox QAbstractItemView {{
+  background: #152236; color: {COLORS["text"]}; border: 1px solid #345071;
+  selection-background-color: #263A55;
 }}
 QCheckBox {{ font-size: 10px; color: {COLORS["muted"]}; spacing: 4px; }}
 QScrollArea {{ background: transparent; border: none; }}
@@ -498,6 +707,19 @@ class FloatingOverlay(QWidget):
         self.mmr_data: dict[str, Any] | None = None
         self.mmr_error = ""
         self.mmr_copied_note = ""
+        self.mmr_action_note = ""
+        self.mmr_action_error = False
+        self.mmr_aug_editor_open = False
+        self.mmr_aug_edit_key = ""
+        self.mmr_aug_busy = False
+        self._tab_hold_started = 0.0
+        self._tab_last_scan_mono = 0.0
+        self._auto_scan_tab = True
+        self._scoreboard_armed_until = 0.0
+        self._scoreboard_armed_last_sec = -1
+        self._scoreboard_restore_state: tuple[bool, QPoint, QSize] | None = None
+        self._scoreboard_scan_passive = False
+        self._scoreboard_opacity_hidden = False
         self.scan: dict[str, Any] | None = None
         self.preview: dict[str, Any] | None = None
         self.service_error = ""
@@ -535,6 +757,8 @@ class FloatingOverlay(QWidget):
         self._api.live_ready.connect(self._on_live)
         self._api.mmr_ready.connect(self._on_mmr)
         self._api.mmr_failed.connect(self._on_mmr_error)
+        self._api.mmr_action_ready.connect(self._on_mmr_action)
+        self._api.mmr_action_failed.connect(self._on_mmr_action_error)
         self._api.scan_ready.connect(self._on_scan)
         self._api.scan_failed.connect(self._on_scan_error)
         self._api.champion_ready.connect(self._on_champion)
@@ -564,6 +788,10 @@ class FloatingOverlay(QWidget):
         self._f9_timer.setInterval(80)
         self._f9_timer.timeout.connect(self._poll_f9)
         self._f9_timer.start()
+        self._tab_timer = QTimer(self)
+        self._tab_timer.setInterval(80)
+        self._tab_timer.timeout.connect(self._poll_tab_scoreboard)
+        self._tab_timer.start()
         self._wake_enabled = False
         self._wake_hotkey = "Shift+Z"
         self._wake_mods: set[str] = {"shift"}
@@ -599,14 +827,16 @@ class FloatingOverlay(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
         self.icon = IconWidget(self)
-        self.icon.clicked.connect(self.expand)
+        self.icon.clicked.connect(self._on_icon_clicked)
         layout.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignCenter)
         self.scan_label = QLabel("扫描中…")
         self.scan_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.scan_label.setCursor(Qt.CursorShape.PointingHandCursor)
         self.scan_label.setStyleSheet(
             "background: #101B2C; color: #E9D39A; border: 1px solid #C98B2B; "
             "border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: 600;"
         )
+        self.scan_label.mousePressEvent = self._on_scan_pill_clicked  # type: ignore[method-assign]
         self.scan_label.hide()
         layout.addWidget(self.scan_label, 1, Qt.AlignmentFlag.AlignVCenter)
         return page
@@ -794,36 +1024,39 @@ class FloatingOverlay(QWidget):
         self._icon_animation = group
         group.start()
 
+    def _in_scan_pill_mode(self) -> bool:
+        return self._scan_restore_state is not None or self._scoreboard_restore_state is not None
+
     def _reveal_icon(self) -> None:
-        if self.expanded:
+        if self.expanded or self._in_scan_pill_mode():
             return
         self._hide_timer.stop()
         self._snap_icon(peek=False, animate=True)
 
     def _hide_peek(self) -> None:
-        if self.expanded or self.underMouse():
+        if self.expanded or self._in_scan_pill_mode() or self.underMouse():
             return
         self._snap_icon(peek=True, animate=True)
 
     def _startup_peek(self) -> None:
         """Show the icon fully for a moment when it first launches."""
-        if self.expanded:
+        if self.expanded or self._in_scan_pill_mode():
             return
         self._snap_icon(peek=False, animate=True)
         QTimer.singleShot(1800, self._startup_settle)
 
     def _startup_settle(self) -> None:
-        if not self.expanded and not self.underMouse():
+        if not self.expanded and not self._in_scan_pill_mode() and not self.underMouse():
             self._snap_icon(peek=True, animate=True)
 
     def enterEvent(self, event):
         self._hide_timer.stop()
-        if not self.expanded:
+        if not self.expanded and not self._in_scan_pill_mode():
             self._reveal_icon()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
-        if not self.expanded:
+        if not self.expanded and not self._in_scan_pill_mode():
             self._hide_timer.start(400)
         super().leaveEvent(event)
 
@@ -872,12 +1105,24 @@ class FloatingOverlay(QWidget):
         if self.expanded and not self.isActiveWindow():
             self.collapse()
 
+    def _on_icon_clicked(self) -> None:
+        if self._scoreboard_armed_until > 0.0:
+            self._cancel_scoreboard_wait("已取消记分板扫描")
+            return
+        self.expand()
+
+    def _on_scan_pill_clicked(self, _event: Any) -> None:
+        if self._scoreboard_armed_until > 0.0:
+            self._cancel_scoreboard_wait("已取消记分板扫描")
+
     def expand(self) -> None:
         if self.expanded:
             return
+        keep_game_focus = _is_bare_tab_pressed() and _is_game_foreground()
         self._apply_mode(True)
         self.raise_()
-        self.activateWindow()
+        if not keep_game_focus:
+            self.activateWindow()
     def collapse(self) -> None:
         if not self.expanded:
             return
@@ -933,6 +1178,7 @@ class FloatingOverlay(QWidget):
         self._save_position()
         self._poll.stop()
         self._wake_timer.stop()
+        self._tab_timer.stop()
         if self._keyboard_hook:
             try:
                 ctypes.windll.user32.UnhookWindowsHookEx(self._keyboard_hook)
@@ -957,10 +1203,14 @@ class FloatingOverlay(QWidget):
             app.quit()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape and self.expanded:
-            self.collapse()
-        else:
-            super().keyPressEvent(event)
+        if event.key() == Qt.Key.Key_Escape:
+            if self._scoreboard_armed_until > 0.0:
+                self._cancel_scoreboard_wait("已取消记分板扫描")
+                return
+            if self.expanded:
+                self.collapse()
+                return
+        super().keyPressEvent(event)
 
     # ---------------------------------------------------------------- events
     def _preview_champion_id(self) -> int | None:
@@ -993,18 +1243,79 @@ class FloatingOverlay(QWidget):
         self.mmr_error = message
         self._rebuild(force=True)
 
+    def _on_mmr_action(self, action: str, data: dict[str, Any]) -> None:
+        passive = self._scoreboard_scan_passive and action == "scan_scoreboard"
+        self.mmr_aug_busy = False
+        self._scoreboard_scan_passive = False
+        self._restore_scoreboard_opacity()
+        self._restore_after_scoreboard_wait()
+        if data.get("mmr"):
+            self.mmr_data = {"ok": True, "mmr": data["mmr"]}
+        if data.get("ok"):
+            self.mmr_action_error = False
+            if action == "scan_scoreboard":
+                matched = int(data.get("matched_count") or 0)
+                self.mmr_action_note = (
+                    f"按 TAB 自动识别到 {matched} 个海克斯"
+                    if passive
+                    else str(data.get("note") or "记分板扫描完成")
+                )
+                self._api.get_mmr()
+            elif action == "load_last_game":
+                self.mmr_action_note = str(data.get("note") or "已加载上局海斗数据")
+            elif action == "set_augments":
+                self.mmr_action_note = "已更新该玩家海克斯评分"
+            else:
+                self.mmr_action_note = str(data.get("note") or "已完成")
+            self._rebuild(force=True)
+            QTimer.singleShot(5000, self._clear_mmr_action_note)
+        elif not passive:
+            self.mmr_action_error = True
+            if action == "scan_scoreboard" and data.get("panel_found") is False:
+                self.mmr_action_note = (
+                    "未识别到记分板：请先切回游戏并按住 TAB 键（约 0.3 秒）打开记分板，插件会自动抓取。"
+                )
+            else:
+                self.mmr_action_note = str(data.get("error") or "操作失败")
+            self._rebuild(force=True)
+            QTimer.singleShot(6000, self._clear_mmr_action_note)
+
+    def _on_mmr_action_error(self, message: str) -> None:
+        passive = self._scoreboard_scan_passive
+        self.mmr_aug_busy = False
+        self._scoreboard_scan_passive = False
+        self._restore_scoreboard_opacity()
+        self._restore_after_scoreboard_wait()
+        if passive:
+            return
+        self.mmr_action_error = True
+        self.mmr_action_note = message
+        self._rebuild(force=True)
+        QTimer.singleShot(5000, self._clear_mmr_action_note)
+
+    def _clear_mmr_action_note(self) -> None:
+        if self.mmr_action_note and not self.mmr_aug_busy:
+            self.mmr_action_note = ""
+            self.mmr_action_error = False
+            self._rebuild(force=True)
+
     def _on_snapshot(self, data: dict[str, Any]) -> None:
         self.snap = data
         self.service_error = ""
         lcu = data.get("lcu") or {}
-        self.icon.set_status(bool(lcu.get("connected")), str(lcu.get("phase", "")))
+        is_connected = bool(lcu.get("connected") or lcu.get("live_connected"))
+        self.icon.set_status(is_connected, str(lcu.get("phase", "")))
         phase = {
             "ChampSelect": "选人阶段", "InProgress": "对局中", "Reconnect": "重连中",
             "Lobby": "大厅", "None": "空闲", "Disconnected": "等待客户端",
         }.get(str(lcu.get("phase") or "Disconnected"), str(lcu.get("phase") or ""))
-        self.phase_label.setText(
-            f"{lcu.get('summoner') or 'LCU'} · {phase}" if lcu.get("connected") else "等待英雄联盟客户端"
-        )
+        if lcu.get("connected"):
+            header_text = f"{lcu.get('summoner') or 'LCU'} · {phase}"
+        elif lcu.get("live_connected"):
+            header_text = f"{lcu.get('summoner') or '局内2999'} · 对局中"
+        else:
+            header_text = "等待英雄联盟客户端"
+        self.phase_label.setText(header_text)
         self._refresh_preview()
         self._rebuild()
 
@@ -1038,6 +1349,7 @@ class FloatingOverlay(QWidget):
         was_expanded, position, size = self._scan_restore_state
         self._scan_restore_state = None
         self.scan_label.hide()
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
         self.setMinimumSize(0, 0)
         self.setMaximumSize(16777215, 16777215)
         if was_expanded:
@@ -1121,9 +1433,15 @@ class FloatingOverlay(QWidget):
             self.scan_error,
             self.mmr_error,
             self.mmr_copied_note,
+            self.mmr_action_note,
+            self.mmr_action_error,
+            self.mmr_aug_editor_open,
+            self.mmr_aug_edit_key,
+            self.mmr_aug_busy,
             self.scan.get("at") if self.scan else None,
             self.scanning,
             lcu.get("connected"),
+            lcu.get("live_connected"),
             lcu.get("phase"),
             (my.get("champion") or {}).get("id"),
             tuple(item.get("champion", {}).get("id") for item in snap.get("bench", [])),
@@ -1152,6 +1470,8 @@ class FloatingOverlay(QWidget):
             mmr.get("augment_diff"),
             mmr.get("augment_best_key"),
             mmr.get("augment_best_avg"),
+            tuple(mmr.get("augment_sources") or ()),
+            int(mmr.get("augment_icon_count") or 0),
             (
                 (mmr.get("my_team") or {}).get("augment_total_score"),
                 (mmr.get("my_team") or {}).get("augment_avg_score"),
@@ -1162,6 +1482,7 @@ class FloatingOverlay(QWidget):
                 (
                     p.get("key"),
                     p.get("status"),
+                    p.get("status_label"),
                     p.get("mmr"),
                     p.get("display_name"),
                     p.get("champion_name"),
@@ -1189,6 +1510,8 @@ class FloatingOverlay(QWidget):
 
     def _rebuild(self, force: bool = False) -> None:
         if not self.expanded:
+            return
+        if not force and self.tab == "mmr" and self.mmr_aug_editor_open:
             return
         signature = self._signature_now()
         if not force and signature == self._signature:
@@ -1679,6 +2002,228 @@ class FloatingOverlay(QWidget):
     def _refresh_mmr(self) -> None:
         self._api.get_mmr(refresh=True)
 
+    def _restore_scoreboard_opacity(self) -> None:
+        if self._scoreboard_opacity_hidden:
+            self._scoreboard_opacity_hidden = False
+            self.setWindowOpacity(1.0 if self.expanded else (0.62 if self._peeked else 1.0))
+
+    def _enter_scoreboard_wait_mode(self) -> None:
+        """Collapse panel into a non-blocking top pill and return focus to LoL so TAB works cleanly."""
+
+        if self._scoreboard_restore_state is None:
+            self._scoreboard_restore_state = (self.expanded, self.pos(), self.size())
+        self.expanded = False
+        self._hide_timer.stop()
+        self.stack.setCurrentIndex(0)
+        self.scan_label.setText("请按住游戏内 TAB 记分板（10s）· 点此取消")
+        self.scan_label.show()
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(460, 90)
+        self.resize(355, 68)
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            # Keep pill above the centered TAB scoreboard so it never occludes icons.
+            self.move(
+                area.left() + max(8, (area.width() - self.width()) // 2),
+                area.top() + 14,
+            )
+        self.setWindowOpacity(1.0)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.show()
+        self.raise_()
+        self._raise_topmost()
+        self._scoreboard_armed_until = time.monotonic() + 10.0
+        self._scoreboard_armed_last_sec = 10
+        self._tab_hold_started = 0.0
+        _focus_game_window()
+
+    def _restore_after_scoreboard_wait(self) -> None:
+        self._scoreboard_armed_until = 0.0
+        self._scoreboard_armed_last_sec = -1
+        if self._scoreboard_restore_state is None:
+            return
+        was_expanded, position, size = self._scoreboard_restore_state
+        self._scoreboard_restore_state = None
+        self.scan_label.hide()
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
+        if was_expanded:
+            self.expanded = False
+            self._apply_mode(True)
+            self.resize(size)
+            self.move(position)
+        else:
+            self._apply_mode(False)
+            self.resize(size)
+            self.move(position)
+        self.show()
+        self.raise_()
+        self._raise_topmost()
+
+    def _cancel_scoreboard_wait(self, note: str = "") -> None:
+        self._scoreboard_armed_until = 0.0
+        self._scoreboard_armed_last_sec = -1
+        self._restore_after_scoreboard_wait()
+        if note:
+            self.mmr_action_error = False
+            self.mmr_action_note = note
+            self._rebuild(force=True)
+            QTimer.singleShot(3500, self._clear_mmr_action_note)
+
+    def _trigger_scoreboard_capture_now(self, *, passive: bool, hide_overlay: bool) -> None:
+        self.mmr_aug_busy = True
+        self._scoreboard_scan_passive = passive
+        self._tab_last_scan_mono = time.monotonic()
+        if hide_overlay:
+            # Make overlay transparent for capture without changing focus or cancelling TAB.
+            self._scoreboard_opacity_hidden = True
+            self.setWindowOpacity(0.0)
+            QTimer.singleShot(70, self._api.scan_scoreboard)
+            QTimer.singleShot(3000, self._restore_scoreboard_opacity)
+        else:
+            self._api.scan_scoreboard()
+
+    def _scan_scoreboard_augments(self) -> None:
+        if self.mmr_aug_busy or self._scoreboard_armed_until > 0.0:
+            return
+        # If player is already holding TAB in League (preserved via MA_NOACTIVATE), grab right away!
+        if _is_bare_tab_pressed() and _is_game_foreground():
+            self.mmr_action_error = False
+            self.mmr_action_note = "检测到 TAB 已打开，正在抓取记分板…"
+            self._trigger_scoreboard_capture_now(passive=False, hide_overlay=True)
+            return
+        # Otherwise collapse into a top pill and hand focus back to LoL so pressing TAB never conflicts.
+        if os.name == "nt" and _find_game_hwnd():
+            self._enter_scoreboard_wait_mode()
+            return
+        # When game window isn't found on Windows, clearly instruct the user to enter game & press TAB.
+        if os.name == "nt":
+            self.mmr_action_error = True
+            self.mmr_action_note = "未找到《英雄联盟》对局窗口：请先进入游戏（无边框/窗口化）后按住 TAB 键自动抓取。"
+            self._rebuild(force=True)
+            QTimer.singleShot(6000, self._clear_mmr_action_note)
+            return
+        # Non-Windows fallback
+        self.mmr_aug_busy = True
+        self._scoreboard_scan_passive = False
+        self.mmr_action_error = False
+        self.mmr_action_note = "正在扫描游戏 TAB 记分板（请按住 TAB 键）…"
+        self._rebuild(force=True)
+        self._api.scan_scoreboard()
+
+    def _load_last_game_augments(self) -> None:
+        if self.mmr_aug_busy:
+            return
+        self.mmr_aug_busy = True
+        self.mmr_action_error = False
+        self.mmr_action_note = "正在从客户端读取上局海斗战绩…"
+        self._rebuild(force=True)
+        self._api.load_last_game()
+
+    def _toggle_mmr_aug_editor(self) -> None:
+        self.mmr_aug_editor_open = not self.mmr_aug_editor_open
+        self._rebuild(force=True)
+
+    def _submit_manual_augments(self, mode: str) -> None:
+        if self.mmr_aug_busy:
+            return
+        combo = getattr(self, "_mmr_player_combo", None)
+        edit = getattr(self, "_mmr_aug_input", None)
+        if combo is None:
+            return
+        pkey = str(combo.currentData() or "").strip()
+        if not pkey:
+            return
+        self.mmr_aug_edit_key = pkey
+        text = edit.text().strip() if edit is not None else ""
+        if mode != "clear" and not text:
+            self.mmr_action_error = True
+            self.mmr_action_note = "请输入海克斯名称（多个用逗号分隔）"
+            self._rebuild(force=True)
+            return
+        self.mmr_aug_busy = True
+        self.mmr_action_error = False
+        self.mmr_action_note = "正在更新海克斯评分…"
+        self._rebuild(force=True)
+        self._api.set_player_augments(pkey, text, mode=mode)
+
+    def _poll_tab_scoreboard(self) -> None:
+        if os.name != "nt" or self.mmr_aug_busy or self.scanning:
+            self._tab_hold_started = 0.0
+            return
+        now = time.monotonic()
+
+        # Mode A: Explicitly armed via clicking「扫记分板」— wait for TAB (or O) in game.
+        if self._scoreboard_armed_until > 0.0:
+            try:
+                if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:  # Esc cancels cleanly
+                    self._cancel_scoreboard_wait("已取消记分板扫描")
+                    return
+            except OSError:
+                pass
+            remaining = self._scoreboard_armed_until - now
+            if remaining <= 0.0:
+                self._cancel_scoreboard_wait("等待按 TAB 超时，请在游戏中按住 TAB 后重试")
+                return
+            sec_left = max(1, math.ceil(remaining))
+            if sec_left != self._scoreboard_armed_last_sec:
+                self._scoreboard_armed_last_sec = sec_left
+                self.scan_label.setText(f"请按住游戏内 TAB 记分板（{sec_left}s）· 点此取消")
+            if not _is_game_foreground():
+                self._tab_hold_started = 0.0
+                return
+            tab_down = _is_bare_tab_pressed()
+            o_down = _is_bare_o_pressed()
+            if not (tab_down or o_down):
+                self._tab_hold_started = 0.0
+                return
+            if self._tab_hold_started <= 0.0:
+                self._tab_hold_started = now
+                return
+            need_hold = 0.14 if o_down else 0.18
+            if (now - self._tab_hold_started) >= need_hold:
+                self._scoreboard_armed_until = 0.0
+                self._scoreboard_armed_last_sec = -1
+                self._tab_hold_started = 0.0
+                self.scan_label.setText("正在识别记分板海克斯…")
+                self._trigger_scoreboard_capture_now(passive=False, hide_overlay=False)
+            return
+
+        # Mode B: Passive read-only auto-scan whenever the player holds bare TAB in-game.
+        if not self._auto_scan_tab or not _is_game_foreground():
+            self._tab_hold_started = 0.0
+            return
+        snap = self.snap or {}
+        lcu = snap.get("lcu") or {}
+        mmr = (self.mmr_data or {}).get("mmr") or {}
+        live = (self.live_data or {}).get("live") or {}
+        in_game = (
+            str(lcu.get("phase") or "") in ("GameStart", "InProgress", "Reconnect")
+            or bool(lcu.get("in_game"))
+            or bool(lcu.get("live_connected"))
+            or bool(mmr.get("in_game"))
+            or bool(live.get("in_game"))
+        )
+        if not in_game:
+            self._tab_hold_started = 0.0
+            return
+        icon_count = max(int(mmr.get("augment_icon_count") or 0), int(snap.get("augment_icon_count") or 0))
+        cooldown = 4.0 if icon_count > 0 else 30.0
+        if not _is_bare_tab_pressed():
+            self._tab_hold_started = 0.0
+            return
+        if self._tab_hold_started <= 0.0:
+            self._tab_hold_started = now
+            return
+        held = now - self._tab_hold_started
+        cooldown_ready = self._tab_last_scan_mono <= 0.0 or (now - self._tab_last_scan_mono) >= cooldown
+        if held >= 0.24 and cooldown_ready:
+            self._tab_hold_started = 0.0
+            log.info("passive TAB auto-scan triggered (held=%.2fs, icons=%d)", held, icon_count)
+            self._trigger_scoreboard_capture_now(passive=True, hide_overlay=self.expanded)
+
     def _copy_riot_id(self, text: str) -> None:
         if not text:
             return
@@ -1739,7 +2284,7 @@ class FloatingOverlay(QWidget):
             card.setObjectName("Card")
             lay = QVBoxLayout(card)
             lay.setContentsMargins(12, 14, 12, 14)
-            lay.setSpacing(5)
+            lay.setSpacing(6)
             lay.addWidget(_label("等待选人或对局", "Section", align=Qt.AlignmentFlag.AlignCenter))
             lay.addWidget(
                 _label(
@@ -1749,10 +2294,24 @@ class FloatingOverlay(QWidget):
                     align=Qt.AlignmentFlag.AlignCenter,
                 )
             )
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(6)
+            btn_row.addStretch(1)
             btn = QPushButton("刷新")
             btn.setObjectName("Ghost")
             btn.clicked.connect(self._refresh_mmr)
-            lay.addWidget(btn, 0, Qt.AlignmentFlag.AlignCenter)
+            btn_row.addWidget(btn)
+            last_btn = QPushButton("查看上局海克斯")
+            last_btn.setObjectName("Gold")
+            last_btn.setEnabled(not self.mmr_aug_busy)
+            last_btn.clicked.connect(self._load_last_game_augments)
+            btn_row.addWidget(last_btn)
+            btn_row.addStretch(1)
+            lay.addLayout(btn_row)
+            if self.mmr_action_note:
+                n_lbl = _label(self.mmr_action_note, "Muted", wrap=True, align=Qt.AlignmentFlag.AlignCenter)
+                n_lbl.setStyleSheet(f"font-size: 9px; color: {COLORS['red'] if self.mmr_action_error else COLORS['teal']};")
+                lay.addWidget(n_lbl)
             self.content_layout.addWidget(card)
             return
 
@@ -1896,6 +2455,40 @@ class FloatingOverlay(QWidget):
         # ---- Match augment rating banner (compact, fits strictly inside 390px) ----
         aug_status = str(mmr.get("augment_status") or "unavailable")
         aug_note = str(mmr.get("augment_note") or "")
+        aug_src_labels = list(mmr.get("augment_source_labels") or [])
+        aug_icon_count = int(mmr.get("augment_icon_count") or 0)
+
+        def _build_aug_toolbar() -> QHBoxLayout:
+            tb = QHBoxLayout()
+            tb.setSpacing(4)
+            scan_btn = QPushButton("扫描中" if self.mmr_aug_busy else "扫记分板")
+            scan_btn.setObjectName("Ghost")
+            scan_btn.setEnabled(not self.mmr_aug_busy)
+            scan_btn.setStyleSheet("padding: 3px 7px; font-size: 9.5px;")
+            scan_btn.setToolTip(
+                f"点击后切回游戏按住 TAB 自动抓取（无需同时按）；按住 TAB 时直接点击也不会抢游戏焦点（图标库 {aug_icon_count} 个）"
+            )
+            scan_btn.clicked.connect(self._scan_scoreboard_augments)
+            tb.addWidget(scan_btn)
+
+            edit_btn = QPushButton("收起录入" if self.mmr_aug_editor_open else "录入")
+            edit_btn.setObjectName("Ghost")
+            edit_btn.setStyleSheet("padding: 3px 7px; font-size: 9.5px;")
+            edit_btn.clicked.connect(self._toggle_mmr_aug_editor)
+            tb.addWidget(edit_btn)
+
+            last_btn = QPushButton("上局战绩")
+            last_btn.setObjectName("Ghost")
+            last_btn.setEnabled(not self.mmr_aug_busy)
+            last_btn.setStyleSheet("padding: 3px 7px; font-size: 9.5px;")
+            last_btn.setToolTip("从客户端战绩读取最近一局海克斯大乱斗（2400/KIWI）的官方全员海克斯")
+            last_btn.clicked.connect(self._load_last_game_augments)
+            tb.addWidget(last_btn)
+            tb.addStretch(1)
+            if aug_icon_count > 0:
+                tb.addWidget(_chip(f"图标{aug_icon_count}", COLORS["teal"]))
+            return tb
+
         if aug_status in ("ok", "partial"):
             aug_card = QFrame()
             aug_card.setObjectName("Card")
@@ -1907,7 +2500,7 @@ class FloatingOverlay(QWidget):
             alay.setSpacing(5)
 
             ahead = QHBoxLayout()
-            ahead.setSpacing(5)
+            ahead.setSpacing(4)
             ahead.addWidget(_label("本局海克斯总评", "Section"))
             my_av_cnt = int(my_team.get("augment_valid_count") or 0)
             en_av_cnt = int(enemy_team.get("augment_valid_count") or 0)
@@ -1916,8 +2509,11 @@ class FloatingOverlay(QWidget):
                 ahead.addWidget(_chip("全员", COLORS["green"]))
             else:
                 ahead.addWidget(_chip(f"部分 {my_av_cnt + en_av_cnt}/{all_tot}", COLORS["teal"]))
+            if aug_src_labels:
+                src_txt = aug_src_labels[0] if len(aug_src_labels) == 1 else "多源"
+                ahead.addWidget(_chip(src_txt, COLORS["gold2"]))
             ahead.addStretch(1)
-            ahead.addWidget(_label("0–100 / 个", "Muted"))
+            ahead.addWidget(_label("0–100/个", "Muted"))
             alay.addLayout(ahead)
 
             acmp = QHBoxLayout()
@@ -2034,11 +2630,85 @@ class FloatingOverlay(QWidget):
                 mvp_lbl.setStyleSheet("font-size: 9.5px;")
                 mlay.addWidget(mvp_lbl, 1)
                 alay.addWidget(mvp_box)
+            alay.addLayout(_build_aug_toolbar())
             self.content_layout.addWidget(aug_card)
-        elif aug_note:
-            aug_hint = _label(aug_note, "Muted", wrap=True)
-            aug_hint.setStyleSheet(f"font-size: 9px; color: {COLORS['muted']}; padding: 1px 4px;")
-            self.content_layout.addWidget(aug_hint)
+        else:
+            aug_bar_card = QFrame()
+            aug_bar_card.setObjectName("Card")
+            aug_bar_card.setStyleSheet(
+                "QFrame#Card { border: 1px solid #263A55; background: #101A2B; border-radius: 9px; }"
+            )
+            blay = QVBoxLayout(aug_bar_card)
+            blay.setContentsMargins(8, 6, 8, 6)
+            blay.setSpacing(4)
+            if aug_note:
+                aug_hint = _label(aug_note, "Muted", wrap=True)
+                aug_hint.setStyleSheet(f"font-size: 9px; color: {COLORS['muted']};")
+                blay.addWidget(aug_hint)
+            blay.addLayout(_build_aug_toolbar())
+            self.content_layout.addWidget(aug_bar_card)
+
+        if self.mmr_action_note:
+            act_lbl = _label(self.mmr_action_note, "Muted", wrap=True)
+            act_lbl.setStyleSheet(
+                f"font-size: 9px; padding: 0 3px; color: {COLORS['red'] if self.mmr_action_error else COLORS['teal']};"
+            )
+            self.content_layout.addWidget(act_lbl)
+
+        if self.mmr_aug_editor_open:
+            ed_card = QFrame()
+            ed_card.setObjectName("Card")
+            ed_card.setStyleSheet(
+                "QFrame#Card { border: 1px solid #5BD2C066; background: #122032; border-radius: 9px; }"
+            )
+            elay = QVBoxLayout(ed_card)
+            elay.setContentsMargins(8, 7, 8, 7)
+            elay.setSpacing(5)
+            elay.addWidget(_label("手动录入 / 修正玩家海克斯", "Section"))
+            combo = QComboBox()
+            combo.setMinimumWidth(0)
+            selected_idx = 0
+            idx_counter = 0
+            for side_lbl, group in (("己", my_team.get("players") or []), ("敌", enemy_team.get("players") or [])):
+                for p in group:
+                    pkey = str(p.get("key") or "")
+                    cname = str(p.get("champion_name") or "")
+                    dname = str(p.get("display_name") or "玩家")
+                    me_tag = "[我]" if p.get("is_self") else ""
+                    combo.addItem(f"{side_lbl}{me_tag} · {cname or '?'} · {dname}", pkey)
+                    if (pkey and pkey == self.mmr_aug_edit_key) or (not self.mmr_aug_edit_key and p.get("is_self")):
+                        selected_idx = idx_counter
+                    idx_counter += 1
+            combo.setCurrentIndex(selected_idx)
+            self._mmr_player_combo = combo
+            elay.addWidget(combo)
+
+            aug_edit = QLineEdit()
+            aug_edit.setPlaceholderText("输入海克斯名，多个用逗号分隔（如 珠光护手, 歌利亚巨人）")
+            aug_edit.returnPressed.connect(lambda: self._submit_manual_augments("add"))
+            self._mmr_aug_input = aug_edit
+            elay.addWidget(aug_edit)
+
+            erow = QHBoxLayout()
+            erow.setSpacing(4)
+            add_btn = QPushButton("追加")
+            add_btn.setObjectName("Gold")
+            add_btn.setStyleSheet("padding: 3px 9px; font-size: 9.5px;")
+            add_btn.clicked.connect(lambda: self._submit_manual_augments("add"))
+            erow.addWidget(add_btn)
+            rep_btn = QPushButton("覆盖")
+            rep_btn.setObjectName("Ghost")
+            rep_btn.setStyleSheet("padding: 3px 9px; font-size: 9.5px;")
+            rep_btn.clicked.connect(lambda: self._submit_manual_augments("replace"))
+            erow.addWidget(rep_btn)
+            clr_btn = QPushButton("清空")
+            clr_btn.setObjectName("Ghost")
+            clr_btn.setStyleSheet("padding: 3px 9px; font-size: 9.5px;")
+            clr_btn.clicked.connect(lambda: self._submit_manual_augments("clear"))
+            erow.addWidget(clr_btn)
+            erow.addStretch(1)
+            elay.addLayout(erow)
+            self.content_layout.addWidget(ed_card)
 
         aug_rarity_colors = {
             "prismatic": "#B388FF",
@@ -2102,46 +2772,57 @@ class FloatingOverlay(QWidget):
                     top.addWidget(_chip("★最匹配", COLORS["gold2"]))
                 mmr_val = p.get("mmr")
                 counts = bool(p.get("counts_for_average"))
+                status = str(p.get("status") or "pending")
                 score_text = f"{int(mmr_val):,}" if (counts and mmr_val is not None) else "--"
+                score_color = (
+                    COLORS["gold"]
+                    if status == "hidden" and counts
+                    else self._mmr_color(mmr_val if counts else None)
+                )
                 score_lbl = QLabel(score_text)
                 score_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                score_lbl.setStyleSheet(
-                    f"font-size: 14px; font-weight: 700; color: {self._mmr_color(mmr_val if counts else None)};"
-                )
+                score_lbl.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {score_color};")
                 top.addWidget(score_lbl)
                 rlay.addLayout(top)
 
-                # Line 2: Champion · Rank · Mayhem WR/Games + status/confidence chip
+                # Line 2: Champion · Rank · Mayhem WR/Games or exact diagnostic reason
                 bot = QHBoxLayout()
                 bot.setSpacing(4)
-                status = str(p.get("status") or "pending")
                 rank_text = str(p.get("rank_label") or "无排位")
                 games = int(p.get("mayhem_games") or 0)
                 wr_lbl = str(p.get("mayhem_win_rate_label") or "--")
+                s_label = str(p.get("status_label") or "")
+                diag_text = str(p.get("diagnostic") or p.get("error") or "")
                 parts = []
                 if cname:
                     parts.append(cname)
                 if rank_text and rank_text != "--":
                     parts.append(rank_text)
-                if counts and games > 0:
+                if status == "hidden":
+                    parts.append(s_label or "隐藏·默认1500")
+                elif counts and games > 0:
                     parts.append(f"{wr_lbl}·{games}场")
-                elif status == "hidden":
-                    parts.append("战绩隐藏")
                 elif status == "no_sample":
-                    parts.append("无海斗样本")
+                    parts.append(s_label or "无海斗样本")
                 elif status == "pending":
                     parts.append("查询中…")
                 elif status == "error":
-                    parts.append(str(p.get("status_label") or "查询失败"))
+                    parts.append(s_label or "查询失败")
                 elif status == "unrevealed":
-                    parts.append(str(p.get("status_label") or "未关联身份"))
+                    parts.append(s_label or "未找到会话PUUID")
                 detail_text = " · ".join(parts) if parts else "--"
                 detail_lbl = ElideLabel(detail_text)
                 detail_lbl.setStyleSheet(f"font-size: 9px; color: {COLORS['muted']};")
                 bot.addWidget(detail_lbl, 1)
 
                 tooltip_lines: list[str] = []
-                if counts:
+                if status == "hidden" and counts:
+                    tooltip_lines.append(
+                        f"{display_id}\n估算：{int(mmr_val):,}（战绩隐藏 · 默认计入均值）\n"
+                        f"段位：{rank_text}" + (f"\n原因：{diag_text}" if diag_text else "")
+                    )
+                    bot.addWidget(_chip("隐藏·默认", COLORS["gold"]))
+                elif counts:
                     conf = str(p.get("confidence") or "low")
                     conf_map = {"high": ("高", COLORS["green"]), "medium": ("中", COLORS["teal"]), "low": ("低", COLORS["gold2"])}
                     c_text, c_col = conf_map.get(conf, ("低", COLORS["muted"]))
@@ -2153,10 +2834,20 @@ class FloatingOverlay(QWidget):
                         )
                     bot.addWidget(_chip(c_text, c_col))
                 elif status == "hidden":
-                    bot.addWidget(_chip("隐藏", COLORS["red"]))
+                    if diag_text:
+                        tooltip_lines.append(f"{display_id}\n原因：{diag_text}")
+                    bot.addWidget(_chip("隐藏", COLORS["gold"]))
                 elif status == "no_sample":
+                    if diag_text:
+                        tooltip_lines.append(f"{display_id}\n原因：{diag_text}")
                     bot.addWidget(_chip("无样本", COLORS["muted"]))
+                elif status == "unrevealed":
+                    if diag_text:
+                        tooltip_lines.append(f"{display_id}\n原因：{diag_text}")
+                    bot.addWidget(_chip("未关联", COLORS["muted"]))
                 elif status == "error":
+                    if diag_text:
+                        tooltip_lines.append(f"{display_id}\n原因：{diag_text}")
                     bot.addWidget(_chip("失败", COLORS["red"]))
                 rlay.addLayout(bot)
 
@@ -2267,6 +2958,8 @@ class FloatingOverlay(QWidget):
             if not isinstance(hotkeys, dict):
                 hotkeys = {}
             self._wake_enabled = bool(hotkeys.get("wake_overlay_enabled", False))
+            mmr_cfg = raw.get("mmr") if isinstance(raw, dict) and isinstance(raw.get("mmr"), dict) else {}
+            self._auto_scan_tab = bool(mmr_cfg.get("auto_scan_tab", True))
             self._wake_hotkey = str(hotkeys.get("wake_overlay", "Shift+Z") or "Shift+Z")
             self._scan_hotkey = str(hotkeys.get("scan_augments_hotkey", "Shift+X") or "Shift+X")
             mods, vk = self._parse_hotkey(self._wake_hotkey)
@@ -2334,10 +3027,29 @@ class FloatingOverlay(QWidget):
             self._wake_timer.start()
             log.info("RegisterHotKey unavailable; polling fallback active")
 
+    def _cursor_hits_text_input(self) -> bool:
+        try:
+            widget = self.childAt(self.mapFromGlobal(QCursor.pos()))
+        except Exception:
+            return False
+        cur = widget
+        while cur is not None and cur is not self:
+            if isinstance(cur, (QLineEdit, QComboBox)):
+                return True
+            cur = cur.parentWidget()
+        return False
+
     def nativeEvent(self, event_type, message):
         if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             try:
                 msg = ctypes.cast(int(message), ctypes.POINTER(wintypes.MSG)).contents
+                if (
+                    msg.message == _WM_MOUSEACTIVATE
+                    and (_is_game_foreground() or self._scoreboard_armed_until > 0.0)
+                    and not self._cursor_hits_text_input()
+                ):
+                    # Keep League of Legends focused on non-text clicks so holding TAB is never cancelled!
+                    return True, _MA_NOACTIVATE
                 if msg.message == 0x0312:  # WM_HOTKEY
                     action = self._registered_hotkeys.get(int(msg.wParam))
                     if action == "wake":
@@ -2535,6 +3247,8 @@ class ApiClient(QWidget):
     live_ready = Signal(dict)
     mmr_ready = Signal(dict)
     mmr_failed = Signal(str)
+    mmr_action_ready = Signal(str, dict)
+    mmr_action_failed = Signal(str)
     scan_ready = Signal(dict)
     scan_failed = Signal(str)
     champion_ready = Signal(dict)
@@ -2551,7 +3265,15 @@ class ApiClient(QWidget):
 
     def _request(self, path: str, method: str = "get", body: dict[str, Any] | None = None) -> QNetworkReply:
         request = QNetworkRequest(QUrl(self.base + path))
-        request.setTransferTimeout(4000 if path != "/scan" else 180000)
+        if path == "/scan":
+            timeout_ms = 180000
+        elif path == "/mmr/scan-scoreboard":
+            timeout_ms = 25000
+        elif path == "/mmr/load-last-game":
+            timeout_ms = 15000
+        else:
+            timeout_ms = 4000
+        request.setTransferTimeout(timeout_ms)
         if method == "get":
             return self.manager.get(request)
         request.setHeader(QNetworkRequest.KnownHeaders.ContentTypeHeader, "application/json")
@@ -2616,6 +3338,29 @@ class ApiClient(QWidget):
             self.mmr_ready.emit(data)
         except Exception as exc:
             self.mmr_failed.emit(str(exc))
+        finally:
+            reply.deleteLater()
+
+    def scan_scoreboard(self) -> None:
+        reply = self._request("/mmr/scan-scoreboard", "post", {})
+        reply.finished.connect(lambda: self._mmr_action_done("scan_scoreboard", reply))
+
+    def load_last_game(self) -> None:
+        reply = self._request("/mmr/load-last-game", "post", {})
+        reply.finished.connect(lambda: self._mmr_action_done("load_last_game", reply))
+
+    def set_player_augments(self, player_key: str, augments: str, *, mode: str = "replace") -> None:
+        reply = self._request("/mmr/augments", "post", {"player_key": player_key, "augments": augments, "mode": mode})
+        reply.finished.connect(lambda: self._mmr_action_done("set_augments", reply))
+
+    def _mmr_action_done(self, action: str, reply: QNetworkReply) -> None:
+        try:
+            data = json.loads(bytes(reply.readAll()).decode("utf-8") or "{}")
+            if reply.error() != QNetworkReply.NetworkError.NoError and not data:
+                raise RuntimeError(reply.errorString() or "操作失败")
+            self.mmr_action_ready.emit(action, data)
+        except Exception as exc:
+            self.mmr_action_failed.emit(str(exc))
         finally:
             reply.deleteLater()
 

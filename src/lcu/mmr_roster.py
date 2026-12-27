@@ -24,14 +24,16 @@ def _safe_int(value: Any, default: int = 0) -> int:
 
 
 def _split_identity(value: Any) -> tuple[str, str]:
-    text = str(value or "").strip().casefold()
+    text = str(value or "").replace("\u200b", "").replace("\ufeff", "").replace("\u3000", " ").strip().casefold()
     if not text:
         return "", ""
     if "#" in text:
         base, tag = text.split("#", 1)
-        base, tag = base.strip(), tag.strip()
+        base = " ".join(base.split())
+        tag = " ".join(tag.split())
         return (f"{base}#{tag}" if tag else base), base
-    return text, text
+    norm = " ".join(text.split())
+    return norm, norm
 
 
 def _member_riot_id(raw: dict[str, Any]) -> tuple[str, str]:
@@ -98,12 +100,14 @@ class RosterSnapshot:
 
     @property
     def signature(self) -> tuple[Any, ...]:
+        # Intentionally exclude champion_id so ARAM ChampSelect rerolls / bench swaps
+        # never bump MMRTracker._generation and abort in-flight player MMR lookups.
         return (
             self.source,
             self.in_game,
             self.game_id,
-            tuple((m.key, m.champion_id) for m in self.my_team),
-            tuple((m.key, m.champion_id) for m in self.enemy_team),
+            tuple((m.key, m.puuid) for m in self.my_team),
+            tuple((m.key, m.puuid) for m in self.enemy_team),
             self.enemy_hidden_count,
         )
 
@@ -349,17 +353,52 @@ def build_mmr_roster(
             is_enemy: bool,
             team_label: str,
         ) -> tuple[RosterMember, ...]:
-            out: list[RosterMember] = []
-            # Build ordered index mapping into lcu_pool
             pref_indices = {id(m): idx for idx, m in enumerate(lcu_pool)}
-            pref_subset = preferred_pool + [m for m in lcu_pool if id(m) not in {id(x) for x in preferred_pool}]
-            local_used: set[int] = set()
-            for lp in live_players:
-                matched = _match_live_to_lcu(lp, pref_subset, local_used)
+            pref_available = [m for m in preferred_pool if pref_indices.get(id(m)) not in used_all]
+            other_available = [
+                m
+                for m in lcu_pool
+                if pref_indices.get(id(m)) not in used_all and id(m) not in {id(x) for x in pref_available}
+            ]
+
+            matched_map: list[RosterMember | None] = [None] * len(live_players)
+            pref_used: set[int] = set()
+            other_used: set[int] = set()
+
+            # Pass 1: match within the corresponding team first (prevents cross-team collisions).
+            for idx_lp, lp in enumerate(live_players):
+                matched = _match_live_to_lcu(lp, pref_available, pref_used)
                 if matched is not None:
-                    global_idx = pref_indices.get(id(matched))
-                    if global_idx is not None:
-                        used_all.add(global_idx)
+                    matched_map[idx_lp] = matched
+                    g_idx = pref_indices.get(id(matched))
+                    if g_idx is not None:
+                        used_all.add(g_idx)
+
+            # Pass 2: if exactly one live player and one same-team LCU member remain unmatched, pair them.
+            unmatched_lp = [i for i, m in enumerate(matched_map) if m is None]
+            unmatched_pref = [i for i in range(len(pref_available)) if i not in pref_used]
+            if len(unmatched_lp) == 1 and len(unmatched_pref) == 1:
+                m_last = pref_available[unmatched_pref[0]]
+                matched_map[unmatched_lp[0]] = m_last
+                pref_used.add(unmatched_pref[0])
+                g_idx = pref_indices.get(id(m_last))
+                if g_idx is not None:
+                    used_all.add(g_idx)
+
+            # Pass 3: fallback to any remaining globally unused LCU members from the other pool.
+            for idx_lp, lp in enumerate(live_players):
+                if matched_map[idx_lp] is not None:
+                    continue
+                matched = _match_live_to_lcu(lp, other_available, other_used)
+                if matched is not None:
+                    matched_map[idx_lp] = matched
+                    g_idx = pref_indices.get(id(matched))
+                    if g_idx is not None:
+                        used_all.add(g_idx)
+
+            out: list[RosterMember] = []
+            for lp, matched in zip(live_players, matched_map):
+                if matched is not None:
                     puuid = matched.puuid
                     sid = matched.summoner_id
                     riot_id = lp.riot_id or matched.riot_id

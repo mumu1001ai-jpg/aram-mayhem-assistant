@@ -97,10 +97,65 @@ def enable_dpi_awareness() -> None:
 
 if os.name == "nt":
     _user32 = ctypes.windll.user32
+    _kernel32 = ctypes.windll.kernel32
     _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    try:
+        _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        _user32.IsWindowVisible.restype = wintypes.BOOL
+        _user32.IsIconic.argtypes = [wintypes.HWND]
+        _user32.IsIconic.restype = wintypes.BOOL
+        _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        _user32.GetClassNameW.restype = ctypes.c_int
+        _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        _user32.GetWindowTextLengthW.restype = ctypes.c_int
+        _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        _user32.GetWindowTextW.restype = ctypes.c_int
+        _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        _user32.GetClientRect.restype = wintypes.BOOL
+        _user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        _user32.ClientToScreen.restype = wintypes.BOOL
+        _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        _kernel32.OpenProcess.restype = wintypes.HANDLE
+        _kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        _kernel32.CloseHandle.restype = wintypes.BOOL
+    except AttributeError:
+        pass
 else:  # pragma: no cover - importable on non-Windows for tests
     _user32 = None
+    _kernel32 = None
     _WNDENUMPROC = None
+
+
+def _process_image_name(hwnd: int) -> str:
+    if os.name != "nt" or _user32 is None or _kernel32 is None or not hwnd:
+        return ""
+    try:
+        pid = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        handle = _kernel32.OpenProcess(0x1000, False, pid.value)
+        if not handle:
+            return ""
+        try:
+            size = wintypes.DWORD(512)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return buf.value.casefold()
+        finally:
+            _kernel32.CloseHandle(handle)
+    except OSError:
+        return ""
+    return ""
 
 
 def _window_text(hwnd: int) -> str:
@@ -138,33 +193,45 @@ def find_game_window() -> GameWindow | None:
 
     if os.name != "nt" or _user32 is None:
         return None
-    candidates: list[GameWindow] = []
+    candidates: list[tuple[int, GameWindow]] = []
 
     def callback(hwnd: int, _lparam: int) -> bool:
         try:
             if not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd):
                 return True
             class_name = _class_name(hwnd)
+            if class_name == "RCLIENT":
+                return True
             title = _window_text(hwnd)
             lowered = title.casefold().strip()
-            is_game_class = class_name in {"RiotWindowClass", "RiotWindowClassGame"}
-            # Do not accept arbitrary browser/page titles that merely contain
-            # "英雄联盟" or "League of Legends"; only the exact game title or
-            # Riot's game window class is safe.
-            is_game_title = lowered in {
-                "league of legends",
-                "league of legends (tm) client",
-                "英雄联盟",
-                "英雄联盟客户端",
-            }
-            if not (is_game_class or is_game_title):
-                return True
             if "leagueclient" in lowered:
+                return True
+            proc_image = _process_image_name(int(hwnd))
+            if "leagueclient" in proc_image:
+                return True
+            is_game_class = class_name in {"RiotWindowClass", "RiotWindowClassGame"}
+            is_game_exe = proc_image.endswith("\\league of legends.exe")
+            # Do not accept LCU lobby client or browser tabs that merely share
+            # the game's title; only the actual game window is safe.
+            is_game_title = (
+                lowered
+                in {
+                    "league of legends",
+                    "league of legends (tm) client",
+                    "英雄联盟",
+                    "英雄联盟客户端",
+                }
+                and class_name not in {"Chrome_WidgetWin_1", "MozillaWindowClass"}
+            )
+            if not (is_game_class or is_game_exe or is_game_title):
                 return True
             rect = _client_rect(hwnd)
             if rect is None:
                 return True
-            candidates.append(GameWindow(hwnd=int(hwnd), title=title, class_name=class_name, rect=rect))
+            priority = 2 if (is_game_class or is_game_exe) else 1
+            candidates.append(
+                (priority, GameWindow(hwnd=int(hwnd), title=title, class_name=class_name, rect=rect))
+            )
         except Exception:
             log.debug("Window enumeration failed for hwnd=%s", hwnd, exc_info=True)
         return True
@@ -175,7 +242,7 @@ def find_game_window() -> GameWindow | None:
         raise CaptureError(f"枚举游戏窗口失败: {exc}") from exc
     if not candidates:
         return None
-    return max(candidates, key=lambda item: item.rect.width * item.rect.height)
+    return max(candidates, key=lambda item: (item[0], item[1].rect.width * item[1].rect.height))[1]
 
 
 class ScreenCapture:

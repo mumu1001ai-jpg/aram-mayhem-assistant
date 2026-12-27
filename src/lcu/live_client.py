@@ -715,6 +715,81 @@ def parse_playerlist(
         active_player=active,
         summoner_hint=summoner_hint,
     )
+    event_aug_map = _parse_augment_events(events, augment_lookup=augment_lookup)
+    if event_aug_map:
+        def _merge_event_augs(group: list[PlayerSnapshot]) -> list[PlayerSnapshot]:
+            merged: list[PlayerSnapshot] = []
+            for p in group:
+                if p.augments:
+                    merged.append(p)
+                    continue
+                matched_augs: list[AugmentSnapshot] = []
+                fulls, bases = _collect_identity_keys(
+                    extra_hints=(p.riot_id, p.summoner_name, p.champion_name)
+                )
+                for key_id in (*fulls, *bases):
+                    if key_id in event_aug_map:
+                        matched_augs.extend(event_aug_map[key_id])
+                if matched_augs:
+                    dedup: list[AugmentSnapshot] = []
+                    seen: set[tuple[int, str]] = set()
+                    for aug in matched_augs:
+                        dk = (aug.id, aug.name.casefold() if aug.id <= 0 else "")
+                        if dk not in seen:
+                            seen.add(dk)
+                            dedup.append(aug)
+                    merged.append(
+                        PlayerSnapshot(
+                            champion_id=p.champion_id,
+                            champion_name=p.champion_name,
+                            raw_champion_name=p.raw_champion_name,
+                            summoner_name=p.summoner_name,
+                            riot_id=p.riot_id,
+                            team=p.team,
+                            level=p.level,
+                            kills=p.kills,
+                            deaths=p.deaths,
+                            assists=p.assists,
+                            creep_score=p.creep_score,
+                            is_dead=p.is_dead,
+                            respawn_timer=p.respawn_timer,
+                            summoner_spells=p.summoner_spells,
+                            items=p.items,
+                            augments=tuple(dedup[:6]),
+                            is_self=p.is_self,
+                            is_enemy=p.is_enemy,
+                        )
+                    )
+                else:
+                    merged.append(p)
+            return merged
+
+        allies = _merge_event_augs(allies)
+        enemies = _merge_event_augs(enemies)
+        if self_player is not None:
+            for p in allies:
+                if p.is_self:
+                    self_player = p
+                    break
+
+    schema_keys: list[str] = []
+    if active:
+        for k in sorted(active.keys()):
+            schema_keys.append(f"active:{k}")
+    if raw_rows and isinstance(raw_rows[0], dict):
+        for k in sorted(raw_rows[0].keys()):
+            schema_keys.append(f"player:{k}")
+    if isinstance(events, dict) and isinstance(events.get("Events"), list):
+        ev_names = sorted(
+            {
+                str(ev.get("EventName") or "").strip()
+                for ev in events["Events"]
+                if isinstance(ev, dict) and str(ev.get("EventName") or "").strip()
+            }
+        )
+        for ev_name in ev_names:
+            schema_keys.append(f"event:{ev_name}")
+
     return LiveGameSnapshot(
         available=True,
         in_game=True,
@@ -728,10 +803,57 @@ def parse_playerlist(
         my_team=TeamSnapshot(team_id=self_team, is_enemy=False, players=tuple(allies), hidden_count=0),
         enemy_team=TeamSnapshot(team_id=enemy_team_id, is_enemy=True, players=tuple(enemies), hidden_count=0),
         last_death_event=last_death_event,
+        augment_schema_keys=tuple(schema_keys[:64]),
         updated_at=timestamp,
         stale=False,
         error="",
     )
+
+
+def _parse_augment_events(
+    events: Any,
+    *,
+    augment_lookup: Callable[[int | str], tuple[int, str, str] | None] | None = None,
+) -> dict[str, list[AugmentSnapshot]]:
+    """Defensively extract any augment-related entries inside ``events.Events``."""
+
+    if not isinstance(events, dict):
+        return {}
+    ev_list = events.get("Events")
+    if not isinstance(ev_list, list):
+        return {}
+    out: dict[str, list[AugmentSnapshot]] = {}
+    for ev in ev_list:
+        if not isinstance(ev, dict):
+            continue
+        ev_name = str(ev.get("EventName") or "").casefold()
+        if "augment" not in ev_name and "kiwi" not in ev_name:
+            continue
+        raw_aug = (
+            ev.get("AugmentID")
+            or ev.get("AugmentId")
+            or ev.get("AugmentName")
+            or ev.get("Augment")
+            or ev.get("augmentId")
+            or ev.get("augmentName")
+        )
+        if raw_aug in (None, "", 0, "0"):
+            continue
+        augs = _parse_augments({"augments": [raw_aug]}, augment_lookup=augment_lookup)
+        if not augs:
+            continue
+        player_name = (
+            ev.get("PlayerName")
+            or ev.get("SummonerName")
+            or ev.get("RiotID")
+            or ev.get("Recipient")
+            or ev.get("VictimName")
+            or ""
+        )
+        fulls, bases = _collect_identity_keys(extra_hints=str(player_name))
+        for key_id in (*fulls, *bases):
+            out.setdefault(key_id, []).extend(augs)
+    return out
 
 
 def parse_live_game(
@@ -1000,6 +1122,7 @@ class LiveClientReader:
                 enemy_team=prev.enemy_team,
                 last_death_event=prev.last_death_event,
                 death_recap_ocr=prev.death_recap_ocr,
+                augment_schema_keys=prev.augment_schema_keys,
                 updated_at=prev.updated_at,
                 stale=True,
                 error=error,

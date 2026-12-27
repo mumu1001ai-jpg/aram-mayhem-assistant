@@ -80,15 +80,18 @@ from src.data.store import StatsRepository
 from src.lcu.connector import LCUAuthError, LCUClient, LCUConnector, LCUError, QueueInfo
 from src.lcu.listener import parse_champ_select, parse_queue_info
 from src.lcu.live_client import LiveClientReader, _normalize_augment_rarity, champ_select_live_snapshot
-from src.lcu.mmr_roster import build_mmr_roster
+from src.lcu.mmr_roster import RosterMember, RosterSnapshot, build_mmr_roster
 from src.mmr.augment_rating import enrich_match_mmr_with_augments
+from src.mmr.augment_store import SOURCE_LABELS, MatchAugmentStore, extract_postgame_augments
 from src.mmr.cache import MMRCache
+from src.mmr.estimator import MAYHEM_GAME_MODES, MAYHEM_QUEUE_IDS
 from src.mmr.provider import LocalLCUProvider
 from src.mmr.service import MMRTracker
+from src.vision.augment_icons import AugmentIconCache
 
 log = logging.getLogger("aram-dsh-service")
 
-VERSION = "0.8.2"
+VERSION = "0.8.6"
 IN_GAME_PHASES = {"GameStart", "InProgress", "Reconnect"}
 _IDLE_PHASES = {"None", "Lobby", "Matchmaking", "EndOfGame", "WaitingForStats"}
 
@@ -292,6 +295,8 @@ def _player_augment_rating_json(rating: PlayerAugmentRating) -> dict[str, Any]:
         "delta_label": _delta_pp_label(rating.delta),
         "games": rating.games,
         "has_champion_sample": rating.has_champion_sample,
+        "source": rating.source,
+        "source_label": SOURCE_LABELS.get(rating.source, ""),
     }
 
 
@@ -364,6 +369,7 @@ def _player_mmr_json(player: PlayerMMR) -> dict[str, Any]:
         "source": player.source,
         "updated_at": player.updated_at,
         "error": player.error,
+        "diagnostic": player.diagnostic,
         "augments": [_player_augment_rating_json(r) for r in player.augments],
         "augment_total_score": round(player.augment_total_score, 1),
         "augment_avg_score": round(player.augment_avg_score, 1) if player.augment_avg_score is not None else None,
@@ -413,6 +419,11 @@ def _match_mmr_json(snap: MatchMMRSnapshot) -> dict[str, Any]:
         "augment_best_delta": snap.augment_best_delta,
         "augment_best_delta_label": _delta_pp_label(snap.augment_best_delta),
         "augment_note": snap.augment_note,
+        "augment_sources": list(snap.augment_sources),
+        "augment_source_labels": [SOURCE_LABELS.get(s, s) for s in snap.augment_sources],
+        "augment_icon_count": snap.augment_icon_count,
+        "augment_schema_keys": list(snap.augment_schema_keys),
+        "augment_postgame_available": snap.augment_postgame_available,
         "progress_done": snap.progress_done,
         "progress_total": snap.progress_total,
         "loading": snap.loading,
@@ -600,13 +611,17 @@ class AramService:
         self.epoch = 0
         self._summary_cache: dict[tuple[int, int, int], dict[str, Any]] = {}
         self._live_build_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
-        self.live_reader = LiveClientReader(timeout=0.8, min_interval=1.0)
+        self.live_reader = LiveClientReader(timeout=1.5, min_interval=1.0)
         self.connector = LCUConnector(
             timeout=lcu_timeout,
             install_dir=self.settings.settings.lcu.install_dir or None,
         )
         self._client: LCUClient | None = None
         self._client_key: tuple[int, str] | None = None
+        self._lcu_fail_streak = 0
+        self._last_good_lcu: dict[str, Any] | None = None
+        self._last_good_lcu_at = 0.0
+        self._live_probe_snap: LiveGameSnapshot | None = None
         self._summoner_name = ""
         self._summoner_puuid = ""
         self._summoner_hints: tuple[str, ...] = ()
@@ -643,6 +658,14 @@ class AramService:
         self._cd_augments_loaded_at = 0.0
         self._cd_augments_by_id: dict[int, tuple[int, str, str]] = {}
         self._cd_augments_by_name: dict[str, tuple[int, str, str]] = {}
+        self.augment_store = MatchAugmentStore()
+        self.augment_icons = AugmentIconCache(self.db_path.parent / "augment_icons")
+        self._icon_sync_last_try = 0.0
+        self._icon_sync_lock = threading.Lock()
+        self._last_roster: RosterSnapshot | None = None
+        self._last_schema_keys: tuple[str, ...] = ()
+        self._postgame_roster: RosterSnapshot | None = None
+        self._postgame_checked_game_id = 0
 
     def _ensure_data(self) -> None:
         try:
@@ -843,12 +866,12 @@ class AramService:
             return self._summoner_hints
         return (self._summoner_name,) if self._summoner_name else ()
 
-    def _live_champion_id(self) -> int:
-        """Resolve the current champion from the in-game Live Client Data API."""
+    def _live_probe(self) -> LiveGameSnapshot | None:
+        """Probe Riot 127.0.0.1:2999 Live Client Data (throttled to <= once per 2s)."""
 
         now = time.monotonic()
-        if now - self._live_champion_at < 2.0:
-            return self._live_champion
+        if self._live_probe_snap is not None and now - self._live_champion_at < 2.0:
+            return self._live_probe_snap
         self._live_champion_at = now
         state = self._state
         snap = self.live_reader.fetch(
@@ -858,9 +881,15 @@ class AramService:
             item_lookup=self._item_lookup,
             augment_lookup=self._augment_lookup,
         )
-        found_id = snap.self_player.champion_id if snap.available and snap.self_player else 0
-        self._live_champion = found_id
-        return found_id
+        self._live_probe_snap = snap
+        self._live_champion = snap.self_player.champion_id if snap.available and snap.self_player else 0
+        return snap
+
+    def _live_champion_id(self) -> int:
+        """Resolve the current champion from the in-game Live Client Data API."""
+
+        snap = self._live_probe()
+        return snap.self_player.champion_id if snap and snap.available and snap.self_player else 0
 
     def live_snapshot(self, *, force: bool = False) -> LiveGameSnapshot:
         """Return merged read-only live match or champ-select team snapshot."""
@@ -1124,6 +1153,394 @@ class AramService:
             force=force,
         )
 
+    @staticmethod
+    def _match_game_key(roster: RosterSnapshot) -> str:
+        if roster.game_id > 0:
+            return f"game:{roster.game_id}"
+        keys = sorted(m.key for m in (*roster.my_team, *roster.enemy_team) if m.key)
+        return "roster:" + ",".join(keys)[:180] if keys else ""
+
+    def _maybe_sync_icons_async(self) -> None:
+        if self.augment_icons.count() >= 50:
+            return
+        with self._icon_sync_lock:
+            now = time.monotonic()
+            if (now - self._icon_sync_last_try) < 120.0:
+                return
+            with self._lcu_lock:
+                client = self._client
+            if client is None:
+                return
+            self._icon_sync_last_try = now
+        threading.Thread(
+            target=self.augment_icons.sync,
+            args=(client,),
+            kwargs={"allow_cdn": False},
+            name="augment-icon-sync",
+            daemon=True,
+        ).start()
+
+    def _apply_postgame_report(
+        self,
+        report: Any,
+        game_key: str,
+        members: tuple[RosterMember, ...],
+    ) -> int:
+        if not report or not report.has_augments:
+            return 0
+        applied = 0
+        used_keys: set[str] = set()
+        for part in report.participants:
+            if not part.augments:
+                continue
+            target: RosterMember | None = None
+            if part.puuid:
+                target = next(
+                    (m for m in members if m.key not in used_keys and m.puuid and m.puuid.casefold() == part.puuid.casefold()),
+                    None,
+                )
+            if target is None and part.riot_id:
+                rid = part.riot_id.casefold()
+                target = next(
+                    (m for m in members if m.key not in used_keys and m.riot_id and m.riot_id.casefold() == rid),
+                    None,
+                )
+            if target is None and part.champion_id > 0:
+                cands = [m for m in members if m.key not in used_keys and m.champion_id == part.champion_id]
+                if len(cands) == 1:
+                    target = cands[0]
+            if target is None:
+                continue
+            used_keys.add(target.key)
+            self.augment_store.record(
+                game_key,
+                target.key,
+                part.augments,
+                source="match_history",
+                confidence=1.0,
+                mode="merge_if_higher",
+            )
+            applied += 1
+        return applied
+
+    def _try_load_eog_augments(self, client: LCUClient | None, roster: RosterSnapshot) -> None:
+        if client is None or not roster.available:
+            return
+        try:
+            eog = client.eog_stats_block()
+        except Exception:
+            eog = None
+        if not eog:
+            return
+        gid = int(eog.get("gameId") or roster.game_id or 0)
+        if gid <= 0 or gid == self._postgame_checked_game_id:
+            return
+        self._postgame_checked_game_id = gid
+        game_key = self._match_game_key(roster)
+        members = (*roster.my_team, *roster.enemy_team)
+        report = extract_postgame_augments(eog, augment_lookup=self._augment_lookup)
+        if self._apply_postgame_report(report, game_key, members) > 0:
+            return
+        try:
+            detail = client.match_detail(gid)
+        except Exception:
+            detail = None
+        if detail:
+            detail_report = extract_postgame_augments(detail, augment_lookup=self._augment_lookup)
+            self._apply_postgame_report(detail_report, game_key, members)
+
+    def load_last_game_augments(self) -> dict[str, Any]:
+        """Load the latest finished ARAM: Mayhem match from LCU match history (official augments)."""
+
+        self._lcu_snapshot()
+        with self._lcu_lock:
+            client = self._client
+            self_puuid = self._summoner_puuid
+            self_hints = self._summoner_identity_hints()
+        if client is None or not self_puuid:
+            return {"ok": False, "error": "请先打开并登录英雄联盟客户端后再读取上局战绩。"}
+        try:
+            history = client.match_history(self_puuid, beg_index=0, end_index=25)
+        except Exception as exc:
+            return {"ok": False, "error": f"读取战绩列表失败：{exc}"}
+        games: list[dict[str, Any]] = []
+        if isinstance(history, dict):
+            raw_games = history.get("games")
+            if isinstance(raw_games, dict) and isinstance(raw_games.get("games"), list):
+                games = raw_games["games"]
+            elif isinstance(raw_games, list):
+                games = raw_games
+        elif isinstance(history, list):
+            games = history
+
+        target_game_id = 0
+        for g in games:
+            if not isinstance(g, dict):
+                continue
+            qid = int(g.get("queueId") or 0)
+            mode = str(g.get("gameMode") or "").upper()
+            if qid in MAYHEM_QUEUE_IDS or mode in MAYHEM_GAME_MODES:
+                target_game_id = int(g.get("gameId") or 0)
+                if target_game_id > 0:
+                    break
+        if target_game_id <= 0:
+            return {"ok": False, "error": "近期 25 场战绩中未找到海克斯大乱斗（2400/KIWI）对局。"}
+
+        detail = client.match_detail(target_game_id)
+        if not detail:
+            return {"ok": False, "error": f"未能读取对局 {target_game_id} 的详情。"}
+        report = extract_postgame_augments(detail, augment_lookup=self._augment_lookup)
+        if not report.participants:
+            return {"ok": False, "error": f"对局 {target_game_id} 详情中不含参与者数据。"}
+
+        self_team_id = 0
+        norm_self = self_puuid.casefold()
+        hint_set = {h.casefold() for h in self_hints if h}
+        for part in report.participants:
+            if (part.puuid and part.puuid.casefold() == norm_self) or (
+                part.riot_id and part.riot_id.casefold() in hint_set
+            ):
+                self_team_id = part.team_id
+                break
+        if self_team_id == 0:
+            self_team_id = report.participants[0].team_id
+
+        my_members: list[RosterMember] = []
+        enemy_members: list[RosterMember] = []
+        for idx, part in enumerate(report.participants):
+            cid = part.champion_id
+            found = self._champion_by_id_tuple(cid) if cid > 0 else None
+            cname = found[0] if found else (f"英雄 {cid}" if cid > 0 else "")
+            is_self = bool(part.puuid and part.puuid.casefold() == norm_self)
+            is_enemy = part.team_id != self_team_id
+            display = part.riot_id or part.summoner_name or (f"玩家 {idx + 1}")
+            key = part.puuid or display.casefold()
+            member = RosterMember(
+                key=key,
+                puuid=part.puuid,
+                riot_id=part.riot_id,
+                summoner_name=part.summoner_name,
+                display_name=display,
+                champion_id=cid,
+                champion_name=cname,
+                team="CHAOS" if is_enemy else "ORDER",
+                is_self=is_self,
+                is_enemy=is_enemy,
+                augments=part.augments,
+            )
+            if is_enemy:
+                enemy_members.append(member)
+            else:
+                my_members.append(member)
+
+        roster = RosterSnapshot(
+            available=True,
+            in_game=True,
+            source="match_history",
+            game_mode=report.game_mode or "KIWI",
+            queue_id=report.queue_id or 2400,
+            game_id=target_game_id,
+            my_team=tuple(my_members),
+            enemy_team=tuple(enemy_members),
+        )
+        self._postgame_roster = roster
+        self._last_roster = roster
+        game_key = self._match_game_key(roster)
+        recorded = 0
+        for m in (*my_members, *enemy_members):
+            if m.augments:
+                self.augment_store.record(
+                    game_key,
+                    m.key,
+                    m.augments,
+                    source="match_history",
+                    confidence=1.0,
+                    mode="replace",
+                )
+                recorded += 1
+        mmr_payload = self.mmr(refresh=False)
+        return {
+            "ok": True,
+            "game_id": target_game_id,
+            "players_with_augments": recorded,
+            "note": f"已加载上局海斗（#{target_game_id}），读取到 {recorded}/10 位玩家官方海克斯。",
+            "mmr": mmr_payload["mmr"],
+        }
+
+    def sync_augment_icons(self, *, allow_cdn: bool = False) -> dict[str, Any]:
+        self._lcu_snapshot()
+        with self._lcu_lock:
+            client = self._client
+        return self.augment_icons.sync(client, allow_cdn=allow_cdn)
+
+    def scan_scoreboard_augments(self) -> dict[str, Any]:
+        """Read-only OpenCV scan of the currently visible ``TAB`` scoreboard."""
+
+        if self.augment_icons.count() == 0:
+            self._lcu_snapshot()
+            with self._lcu_lock:
+                client = self._client
+            if client is not None:
+                sync_res = self.augment_icons.sync(client, allow_cdn=False)
+                if not sync_res.get("ok"):
+                    return {"ok": False, "error": sync_res.get("error") or "海克斯图标库同步失败", "icon_count": 0}
+            else:
+                return {
+                    "ok": False,
+                    "error": "图标库为空且未连接客户端；请启动英雄联盟客户端后点「扫记分板」。",
+                    "icon_count": 0,
+                }
+
+        acquired = self._scan_lock.acquire(blocking=False)
+        if not acquired:
+            return {"ok": False, "error": "正在执行 OCR 扫描，请稍后再试。", "icon_count": self.augment_icons.count()}
+
+        capture = None
+        try:
+            from src.vision.capture import CaptureError, ScreenCapture
+            from src.vision.scoreboard_augments import capture_and_scan_scoreboard
+
+            capture = ScreenCapture()
+            result = capture_and_scan_scoreboard(capture, self.augment_icons)
+        except CaptureError as exc:
+            return {"ok": False, "error": str(exc), "icon_count": self.augment_icons.count()}
+        except Exception as exc:
+            log.debug("scoreboard scan failed", exc_info=True)
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "icon_count": self.augment_icons.count()}
+        finally:
+            if capture is not None:
+                capture.close()
+            self._scan_lock.release()
+
+        if not result.ok:
+            return {
+                "ok": False,
+                "panel_found": result.panel_found,
+                "detected_slots": result.detected_slots,
+                "matched_count": result.matched_count,
+                "icon_count": result.icon_count,
+                "error": result.error,
+            }
+
+        roster = self._last_roster
+        if roster is None or not roster.available:
+            self.mmr(refresh=False)
+            roster = self._last_roster
+        applied_players = 0
+        if roster is not None and roster.available:
+            game_key = self._match_game_key(roster)
+            for row in result.rows:
+                if not row.augments:
+                    continue
+                team_list = roster.my_team if row.side == "ally" else roster.enemy_team
+                if 0 <= row.row_index < len(team_list):
+                    member = team_list[row.row_index]
+                    avg_conf = sum(row.scores) / len(row.scores) if row.scores else 0.75
+                    self.augment_store.record(
+                        game_key,
+                        member.key,
+                        row.augments,
+                        source="scoreboard_cv",
+                        confidence=avg_conf,
+                        mode="merge_if_higher",
+                    )
+                    applied_players += 1
+
+        return {
+            "ok": True,
+            "panel_found": result.panel_found,
+            "detected_slots": result.detected_slots,
+            "matched_count": result.matched_count,
+            "applied_players": applied_players,
+            "icon_count": result.icon_count,
+            "note": result.note,
+        }
+
+    def set_player_augments(
+        self,
+        player_key: str,
+        raw_augments: Any,
+        *,
+        mode: str = "replace",
+    ) -> dict[str, Any]:
+        """Manually record, append, or clear a player's augments for the current match."""
+
+        pkey = str(player_key or "").strip()
+        if not pkey:
+            raise ServiceError("请先选择玩家")
+        roster = self._last_roster
+        if roster is None or not roster.available:
+            self.mmr(refresh=False)
+            roster = self._last_roster
+        if roster is None or not roster.available:
+            raise ServiceError("当前无活跃或已加载的对局名单")
+        game_key = self._match_game_key(roster)
+        clean_mode = str(mode or "replace").lower()
+        if clean_mode == "clear":
+            self.augment_store.clear(game_key, pkey)
+            return {"ok": True, "mmr": self.mmr(refresh=False)["mmr"]}
+
+        tokens: list[str] = []
+        if isinstance(raw_augments, (list, tuple)):
+            tokens = [str(item).strip() for item in raw_augments if str(item).strip()]
+        elif isinstance(raw_augments, str):
+            tokens = [tok.strip() for tok in re.split(r"[,，;；]+", raw_augments) if tok.strip()]
+
+        resolved: list[AugmentSnapshot] = []
+        for tok in tokens:
+            found = self._augment_lookup(tok)
+            if found is not None:
+                fid, fname, frarity = found
+                resolved.append(AugmentSnapshot(id=fid, name=fname, raw_name=tok, rarity=frarity or "gold"))
+            else:
+                m = self.matcher.match_augment(tok)
+                if m is not None and m.match_score >= 0.55:
+                    resolved.append(
+                        AugmentSnapshot(
+                            id=m.augment.id,
+                            name=m.augment.name,
+                            raw_name=tok,
+                            rarity=m.augment.rarity or "gold",
+                        )
+                    )
+                else:
+                    raise ServiceError(f"未找到海克斯：{tok}")
+
+        self.augment_store.record(
+            game_key,
+            pkey,
+            resolved,
+            source="manual",
+            confidence=1.0,
+            mode="add" if clean_mode == "add" else "replace",
+        )
+        return {"ok": True, "count": len(resolved), "mmr": self.mmr(refresh=False)["mmr"]}
+
+    def augment_catalog(self, query: str = "", limit: int = 12) -> list[dict[str, Any]]:
+        limit = max(1, min(30, int(limit)))
+        q = str(query or "").strip().casefold()
+        all_augs = self.repo.augments()
+        if q:
+            hits = [a for a in all_augs if q in a.name.casefold()]
+            hits.sort(key=lambda a: (0 if a.name.casefold().startswith(q) else 1, -a.games))
+        else:
+            hits = sorted(all_augs, key=lambda a: a.games, reverse=True)
+        return [
+            {"id": a.id, "name": a.name, "rarity": a.rarity, "rarity_label": a.rarity_label, "tier": a.tier}
+            for a in hits[:limit]
+        ]
+
+    def mmr_augments_debug(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "version": VERSION,
+            "live_2999_schema_keys": list(self._last_schema_keys),
+            "icon_cache": self.augment_icons.status(),
+            "augment_store": self.augment_store.summary(),
+            "postgame_loaded": bool(self._postgame_roster and self._postgame_roster.available),
+            "auto_scan_tab": bool(self.settings.settings.mmr.auto_scan_tab),
+        }
+
     def mmr(self, *, refresh: bool = False) -> dict[str, Any]:
         """Return read-only ARAM: Mayhem estimated MMR for both teams."""
 
@@ -1144,6 +1561,9 @@ class AramService:
             self_puuid = self._summoner_puuid
             self_hints = self._summoner_identity_hints()
 
+        if client is not None:
+            self._maybe_sync_icons_async()
+
         live_snap: LiveGameSnapshot | None = None
         if lcu.get("in_game") or not lcu.get("connected"):
             live_snap = self.live_reader.fetch(
@@ -1153,6 +1573,8 @@ class AramService:
                 item_lookup=self._item_lookup,
                 augment_lookup=self._augment_lookup,
             )
+            if live_snap.available and live_snap.augment_schema_keys:
+                self._last_schema_keys = live_snap.augment_schema_keys
 
         roster = build_mmr_roster(
             gameflow,
@@ -1164,16 +1586,48 @@ class AramService:
             champion_by_id=self._champion_by_id_tuple,
             augment_lookup=self._augment_lookup,
         )
-        provider = LocalLCUProvider(client) if client is not None else None
+        if roster.available:
+            if self._postgame_roster is not None and roster.game_id != self._postgame_roster.game_id:
+                self._postgame_roster = None
+            self._last_roster = roster
+            if phase in ("PreEndOfGame", "EndOfGame", "WaitingForStats"):
+                self._try_load_eog_augments(client, roster)
+        elif self._postgame_roster is not None:
+            roster = self._postgame_roster
+
+        provider = (
+            LocalLCUProvider(client, client_getter=lambda: self._client)
+            if client is not None
+            else None
+        )
         err = ""
         if not roster.available:
             err = str(lcu.get("error") or (live_snap.error if live_snap else "") or "当前未在选人或对局中")
         snap = self.mmr_tracker.snapshot(roster, provider, refresh=refresh, error=err)
+
+        game_key = self._match_game_key(roster)
+        all_members = (*roster.my_team, *roster.enemy_team)
+        resolved_augs, active_sources = self.augment_store.resolve_for_match(game_key, all_members)
+        player_sources: dict[str, str] = {}
+        merged_members: list[RosterMember] = []
+        for m in all_members:
+            entry = resolved_augs.get(m.key)
+            if entry is not None:
+                merged_members.append(replace(m, augments=entry.augments))
+                player_sources[m.key] = entry.source
+            else:
+                merged_members.append(m)
+
         snap = enrich_match_mmr_with_augments(
             snap,
-            (*roster.my_team, *roster.enemy_team),
+            merged_members,
             self.repo,
             self.matcher,
+            player_sources=player_sources,
+            augment_sources=active_sources,
+            augment_icon_count=self.augment_icons.count(),
+            augment_schema_keys=self._last_schema_keys,
+            augment_postgame_available=bool(client is not None and self_puuid),
         )
         return {
             "ok": True,
@@ -1183,31 +1637,34 @@ class AramService:
 
     def _lcu_snapshot(self) -> dict[str, Any]:
         with self._lcu_lock:
-            try:
-                credentials = self.connector.find()
-            except Exception as exc:
-                log.debug("LCU discovery failed: %s", exc)
-                credentials = None
-            if credentials is None:
-                self._close_client()
-                return {
-                    "connected": False,
-                    "phase": "Disconnected",
-                    "summoner": "",
-                    "queue_id": None,
-                    "queue_name": "",
-                    "is_aram": True,
-                    "is_mayhem": False,
-                    "in_game": False,
-                    "mode_label": "等待客户端",
-                    "error": "未找到英雄联盟客户端",
-                    "champ_select": _state_json(self._state),
-                }
-            key = (credentials.port, credentials.token)
-            if self._client is None or self._client_key != key:
-                self._close_client()
+            # Reuse an already-connected LCUClient directly instead of forcing a full
+            # process/disk scan every 30s while the client is healthy.
+            if self._client is None:
+                try:
+                    credentials = self.connector.find()
+                except Exception as exc:
+                    log.debug("LCU discovery failed: %s", exc)
+                    credentials = None
+                if credentials is None:
+                    self._close_client()
+                    return {
+                        "connected": False,
+                        "live_connected": False,
+                        "phase": "Disconnected",
+                        "summoner": "",
+                        "queue_id": None,
+                        "queue_name": "",
+                        "is_aram": True,
+                        "is_mayhem": False,
+                        "in_game": False,
+                        "mode_label": "等待客户端",
+                        "error": "未找到英雄联盟客户端",
+                        "champ_select": _state_json(self._state),
+                    }
+                key = (credentials.port, credentials.token)
                 self._client = LCUClient(credentials, timeout=3.0)
                 self._client_key = key
+                self._lcu_fail_streak = 0
                 self._summoner_name = ""
                 self._summoner_puuid = ""
                 self._summoner_hints = ()
@@ -1253,8 +1710,11 @@ class AramService:
                     self._live_champion = 0
                 elif self._state is None and self._queue.queue_id:
                     self._state = parse_champ_select(None, phase=phase, queue=queue)
-                return {
+                self._lcu_fail_streak = 0
+                self.connector.mark_alive(self._client.credentials)
+                result = {
                     "connected": True,
+                    "live_connected": False,
                     "phase": phase,
                     "summoner": self._summoner_name,
                     "queue_id": queue.queue_id,
@@ -1266,12 +1726,32 @@ class AramService:
                     "error": "",
                     "champ_select": _state_json(self._state),
                 }
+                self._last_good_lcu = dict(result)
+                self._last_good_lcu_at = time.monotonic()
+                return result
             except (LCUAuthError, LCUError) as exc:
+                err_text = str(exc)
+                hard_drop = isinstance(exc, LCUAuthError) or any(
+                    marker in err_text
+                    for marker in ("10061", "10054", "ConnectionRefused", "Failed to establish a new connection")
+                )
+                self._lcu_fail_streak += 1
+                # Absorb a single transient timeout during game-launch loading screen without dropping LCU.
+                if (
+                    not hard_drop
+                    and self._lcu_fail_streak < 2
+                    and self._last_good_lcu is not None
+                    and (time.monotonic() - self._last_good_lcu_at) < 10.0
+                ):
+                    log.debug("Transient LCU hiccup absorbed (streak=%d): %s", self._lcu_fail_streak, exc)
+                    return dict(self._last_good_lcu)
                 log.info("LCU request failed: %s", exc)
                 self._close_client()
                 self.connector.invalidate()
+                self._lcu_fail_streak = 0
                 return {
                     "connected": False,
+                    "live_connected": False,
                     "phase": "Disconnected",
                     "summoner": "",
                     "queue_id": None,
@@ -1280,7 +1760,7 @@ class AramService:
                     "is_mayhem": False,
                     "in_game": False,
                     "mode_label": "等待客户端",
-                    "error": str(exc),
+                    "error": err_text,
                     "champ_select": _state_json(self._state),
                 }
 
@@ -1365,10 +1845,29 @@ try {
 
     def snapshot(self) -> dict[str, Any]:
         lcu = self._lcu_snapshot()
+        if lcu.get("connected"):
+            self._maybe_sync_icons_async()
         state = self._state
         in_game = bool(lcu.get("in_game"))
-        live_id = self._live_champion_id() if (in_game or not lcu.get("connected")) else 0
-        if in_game or (live_id and not (state and state.my_champion_id)):
+        live_snap = self._live_probe() if (in_game or not lcu.get("connected")) else None
+        live_in_game = bool(live_snap and live_snap.available and live_snap.in_game)
+        if live_in_game and live_snap is not None:
+            lcu["live_connected"] = True
+            lcu["in_game"] = True
+            if not lcu.get("connected"):
+                is_mayhem = live_snap.game_mode.upper() == "KIWI"
+                lcu["phase"] = "InProgress"
+                lcu["is_mayhem"] = is_mayhem
+                lcu["mode_label"] = "海克斯大乱斗（局内实时）" if is_mayhem else "对局中（局内实时）"
+                if live_snap.self_player and not lcu.get("summoner"):
+                    lcu["summoner"] = live_snap.self_player.riot_id or live_snap.self_player.summoner_name
+                lcu["error"] = "客户端已关闭/隐藏，当前通过局内实时接口（2999）读取对局"
+        live_id = (
+            live_snap.self_player.champion_id
+            if (live_snap and live_snap.available and live_snap.self_player)
+            else 0
+        )
+        if in_game or live_in_game or (live_id and not (state and state.my_champion_id)):
             my_id = live_id or (state.my_champion_id if state else 0)
         else:
             my_id = (state.my_champion_id if state else 0) or live_id
@@ -1392,6 +1891,7 @@ try {
             "my_champion": my_summary,
             "bench": bench,
             "last_scan": self._last_scan,
+            "augment_icon_count": self.augment_icons.count(),
             "error": self._data_error,
         }
 
@@ -1850,6 +2350,19 @@ def _handler_for(service: AramService):
                 if path == "/mmr":
                     refresh = (query.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
                     return self._send(200, service.mmr(refresh=refresh))
+                if path == "/mmr/augments/debug":
+                    return self._send(200, service.mmr_augments_debug())
+                if path == "/augments/catalog":
+                    return self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "augments": service.augment_catalog(
+                                (query.get("q") or [""])[0],
+                                int((query.get("limit") or ["12"])[0]),
+                            ),
+                        },
+                    )
                 if path == "/champions":
                     return self._send(
                         200,
@@ -1908,6 +2421,24 @@ def _handler_for(service: AramService):
                     )
                 if path == "/mmr/refresh":
                     return self._send(200, service.mmr(refresh=True))
+                if path == "/mmr/scan-scoreboard":
+                    return self._send(200, service.scan_scoreboard_augments())
+                if path == "/mmr/augments":
+                    return self._send(
+                        200,
+                        service.set_player_augments(
+                            str(body.get("player_key") or ""),
+                            body.get("augments"),
+                            mode=str(body.get("mode") or "replace"),
+                        ),
+                    )
+                if path == "/mmr/augments/sync-icons":
+                    return self._send(
+                        200,
+                        service.sync_augment_icons(allow_cdn=bool(body.get("allow_cdn"))),
+                    )
+                if path == "/mmr/load-last-game":
+                    return self._send(200, service.load_last_game_augments())
                 if path == "/refresh":
                     return self._send(200, {"ok": True, "meta": service.refresh(str(body.get("url") or ""))})
                 if path == "/sync-latest":

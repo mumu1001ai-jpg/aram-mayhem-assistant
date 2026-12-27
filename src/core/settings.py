@@ -101,6 +101,7 @@ class MMRSettings:
     concurrency: int = 2
     request_interval: float = 0.15
     refresh_cooldown_seconds: float = 10.0
+    auto_scan_tab: bool = True
 
 
 @dataclass

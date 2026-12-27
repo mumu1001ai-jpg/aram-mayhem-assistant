@@ -31,6 +31,9 @@ LCU_PROCESS_NAMES = {
     "leagueclient.exe",
     "leagueclientux render.exe",
 }
+GAME_PROCESS_NAMES = {
+    "league of legends.exe",
+}
 _PORT_RE = re.compile(r"--app-port=(\d{2,5})")
 _TOKEN_RE = re.compile(r"--remoting-auth-token=([^\s\"']+)")
 _INSTALL_RE = re.compile(r"--install-directory=(?:\"([^\"]+)\"|(\S+))")
@@ -94,6 +97,8 @@ class LCUClient:
         self.timeout = max(0.5, float(timeout))
         self._lock = threading.RLock()
         self._session = requests.Session()
+        # Local LCU runs on 127.0.0.1; bypass Windows/VPN/accelerator proxies.
+        self._session.trust_env = False
         self._session.verify = False
         self._session.auth = ("riot", credentials.token)
         self._session.headers.update(
@@ -177,6 +182,27 @@ class LCUClient:
         value = self.get(f"/lol-summoner/v1/summoners/{sid}")
         return value if isinstance(value, dict) else None
 
+    def summoner_by_riot_id(self, game_name: str, tag_line: str) -> dict[str, Any] | None:
+        gname = str(game_name or "").replace("\u200b", "").replace("\ufeff", "").replace("\u3000", " ").strip()
+        tag = str(tag_line or "").replace("\u200b", "").replace("\ufeff", "").replace("\u3000", " ").strip()
+        if not gname or not tag:
+            return None
+        path = f"/lol-summoner/v1/alias/lookup?gameName={quote(gname, safe='')}&tagLine={quote(tag, safe='')}"
+        code, value = self.get_raw(path)
+        return value if (code == 200 and isinstance(value, dict)) else None
+
+    def summoner_by_name(self, name: str) -> dict[str, Any] | None:
+        clean = str(name or "").replace("\u200b", "").replace("\ufeff", "").replace("\u3000", " ").strip()
+        if not clean:
+            return None
+        if "#" in clean:
+            gname, tag = clean.split("#", 1)
+            found = self.summoner_by_riot_id(gname, tag)
+            if found is not None:
+                return found
+        code, value = self.get_raw(f"/lol-summoner/v1/summoners?name={quote(clean, safe='')}")
+        return value if (code == 200 and isinstance(value, dict)) else None
+
     def get_raw(self, path: str) -> tuple[int, Any]:
         """GET an LCU path and return ``(status_code, parsed_json_or_none)``.
 
@@ -233,6 +259,36 @@ class LCUClient:
         code, value = self.match_history_raw(puuid, beg_index=beg_index, end_index=end_index)
         return value if code == 200 else None
 
+    def match_detail(self, game_id: int) -> dict[str, Any] | None:
+        gid = int(game_id or 0)
+        if gid <= 0:
+            return None
+        code, value = self.get_raw(f"/lol-match-history/v1/games/{gid}")
+        return value if (code == 200 and isinstance(value, dict)) else None
+
+    def eog_stats_block(self) -> dict[str, Any] | None:
+        code, value = self.get_raw("/lol-end-of-game/v1/eog-stats-block")
+        return value if (code == 200 and isinstance(value, dict)) else None
+
+    def get_bytes(self, path: str, *, timeout: float | None = None) -> bytes | None:
+        """GET binary asset bytes from LCU (e.g. ``/lol-game-data/assets/...png``)."""
+
+        if not path:
+            return None
+        clean = path if path.startswith("/") else "/" + path
+        url = self.credentials.base_url + clean
+        req_timeout = min(4.0, self.timeout) if timeout is None else max(0.5, float(timeout))
+        with self._lock:
+            try:
+                response = self._session.request("GET", url, timeout=req_timeout)
+            except requests.RequestException as exc:
+                raise LCUError(f"LCU 资源请求失败: GET {clean}: {exc}") from exc
+        if response.status_code == 401:
+            raise LCUAuthError("LCU 认证失败（HTTP 401）")
+        if response.status_code in (403, 404) or not response.ok or not response.content:
+            return None
+        return bytes(response.content)
+
     def champion_summary(self) -> list[dict[str, Any]]:
         value = self.get("/lol-game-data/assets/v1/champion-summary.json", default=[])
         return value if isinstance(value, list) else []
@@ -255,17 +311,31 @@ class LCUConnector:
         self.install_dir = Path(install_dir).expanduser() if install_dir else None
         self._cached: LCUCredentials | None = None
         self._cached_at = 0.0
+        self._last_miss_at = 0.0
         self._lock = threading.RLock()
 
     def invalidate(self) -> None:
         with self._lock:
             self._cached = None
             self._cached_at = 0.0
+            self._last_miss_at = 0.0
+
+    def mark_alive(self, credentials: LCUCredentials) -> None:
+        """Refresh credential cache timestamp while an active client stays healthy."""
+
+        with self._lock:
+            self._cached = credentials
+            self._cached_at = time.time()
+            self._last_miss_at = 0.0
 
     def find(self, *, force: bool = False) -> LCUCredentials | None:
+        now = time.time()
         with self._lock:
-            if not force and self._cached and time.time() - self._cached_at < 30:
+            if not force and self._cached and now - self._cached_at < 30:
                 return self._cached
+            # Avoid repeated all-drive lockfile scans when client is closed during game.
+            if not force and self._cached is None and self._last_miss_at > 0 and now - self._last_miss_at < 3.5:
+                return None
         candidates: list[LCUCredentials] = []
         env = self._from_env()
         if env:
@@ -283,13 +353,16 @@ class LCUConnector:
                 with self._lock:
                     self._cached = credentials
                     self._cached_at = time.time()
+                    self._last_miss_at = 0.0
                 log.info("LCU connected via %s", credentials.safe_repr())
                 return credentials
+        with self._lock:
+            self._last_miss_at = time.time()
         log.debug("No valid LCU instance found (%d candidate(s))", len(candidates))
         return None
 
     def _validate(self, credentials: LCUCredentials) -> bool:
-        client = LCUClient(credentials, timeout=min(2.0, self.timeout))
+        client = LCUClient(credentials, timeout=min(2.5, self.timeout))
         try:
             response = client.request("GET", "/lol-gameflow/v1/gameflow-phase")
             return response.status_code == 200
@@ -335,10 +408,61 @@ class LCUConnector:
         return result
 
     @staticmethod
+    def _query_process_exe_path(pid: int) -> Path | None:
+        """Query executable path using ``PROCESS_QUERY_LIMITED_INFORMATION`` (works on admin LoL)."""
+
+        if os.name != "nt" or pid <= 0:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return None
+            try:
+                size = wintypes.DWORD(1024)
+                buf = ctypes.create_unicode_buffer(size.value)
+                if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    text = buf.value.strip()
+                    if text:
+                        return Path(text)
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _lockfiles_near_exe(exe_path: Path) -> list[Path]:
+        parent = exe_path.parent
+        grand = parent.parent
+        candidates = [
+            parent / "lockfile",
+            grand / "lockfile",
+            grand / "LeagueClient" / "lockfile",
+            grand / "Game" / "lockfile",
+            parent / "LeagueClient" / "lockfile",
+        ]
+        seen: set[Path] = set()
+        out: list[Path] = []
+        for path in candidates:
+            try:
+                resolved = path.resolve()
+            except OSError:
+                continue
+            if resolved not in seen and resolved.is_file():
+                seen.add(resolved)
+                out.append(resolved)
+        return out
+
+    @staticmethod
     def _from_processes() -> list[LCUCredentials]:
         result: list[LCUCredentials] = []
+        all_names = LCU_PROCESS_NAMES | GAME_PROCESS_NAMES
         try:
-            iterator = psutil.process_iter(["pid", "name", "cmdline"])
+            iterator = psutil.process_iter(["pid", "name"])
         except Exception as exc:  # psutil can fail on hardened systems
             log.debug("psutil process scan failed: %s", exc)
             return result
@@ -346,29 +470,48 @@ class LCUConnector:
             try:
                 info = process.info
                 name = str(info.get("name") or "").casefold()
-                if name not in LCU_PROCESS_NAMES:
+                if name not in all_names:
                     continue
-                cmdline = " ".join(info.get("cmdline") or [])
-                port_match = _PORT_RE.search(cmdline)
-                token_match = _TOKEN_RE.search(cmdline)
-                if not port_match or not token_match:
-                    continue
-                result.append(
-                    LCUCredentials(
-                        port=int(port_match.group(1)),
-                        token=token_match.group(1),
-                        source=f"process:{info.get('pid')}",
-                    )
-                )
-                install_match = _INSTALL_RE.search(cmdline)
-                if install_match:
-                    install_dir = install_match.group(1) or install_match.group(2)
-                    if install_dir:
-                        lockfile = Path(install_dir) / "lockfile"
-                        if lockfile.exists():
-                            parsed = LCUConnector._parse_lockfile(lockfile)
-                            if parsed:
-                                result.append(parsed)
+                pid = int(info.get("pid") or 0)
+                if name in LCU_PROCESS_NAMES:
+                    try:
+                        cmdline = " ".join(process.cmdline() or [])
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                        cmdline = ""
+                    if cmdline:
+                        port_match = _PORT_RE.search(cmdline)
+                        token_match = _TOKEN_RE.search(cmdline)
+                        if port_match and token_match:
+                            result.append(
+                                LCUCredentials(
+                                    port=int(port_match.group(1)),
+                                    token=token_match.group(1),
+                                    source=f"process:{pid}",
+                                )
+                            )
+                        install_match = _INSTALL_RE.search(cmdline)
+                        if install_match:
+                            install_dir = install_match.group(1) or install_match.group(2)
+                            if install_dir:
+                                lockfile = Path(install_dir) / "lockfile"
+                                if lockfile.exists():
+                                    parsed = LCUConnector._parse_lockfile(lockfile)
+                                    if parsed:
+                                        result.append(parsed)
+                # Even when cmdline() raises AccessDenied (elevated WeGame/Admin LoL) or when
+                # only League of Legends.exe is inspectable, find lockfile next to the executable.
+                exe_path: Path | None = None
+                try:
+                    raw_exe = process.exe()
+                    if raw_exe:
+                        exe_path = Path(raw_exe)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    exe_path = LCUConnector._query_process_exe_path(pid)
+                if exe_path is not None:
+                    for lockfile in LCUConnector._lockfiles_near_exe(exe_path):
+                        parsed = LCUConnector._parse_lockfile(lockfile)
+                        if parsed:
+                            result.append(parsed)
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
             except Exception:
@@ -393,7 +536,7 @@ class LCUConnector:
 
     @staticmethod
     def _from_common_lockfiles() -> list[LCUCredentials]:
-        result: list[LCUCredentials] = []
+        found_files: list[tuple[float, Path]] = []
         seen_paths: set[Path] = set()
         for root in LCUConnector._lockfile_roots():
             if not root.exists():
@@ -407,13 +550,16 @@ class LCUConnector:
                     seen_paths.add(lockfile)
                     if not lockfile.is_file():
                         continue
-                    parsed = LCUConnector._parse_lockfile(lockfile)
-                    if parsed:
-                        result.append(parsed)
-                    if len(result) >= 8:
-                        return result
+                    found_files.append((lockfile.stat().st_mtime, lockfile))
                 except (OSError, PermissionError):
                     continue
+        # Validate newest lockfiles first so stale leftovers never crowd out the live client.
+        found_files.sort(key=lambda item: item[0], reverse=True)
+        result: list[LCUCredentials] = []
+        for _mtime, lockfile in found_files[:16]:
+            parsed = LCUConnector._parse_lockfile(lockfile)
+            if parsed:
+                result.append(parsed)
         return result
 
     @staticmethod
@@ -487,6 +633,26 @@ class LCUConnector:
             value = os.environ.get(key)
             if value:
                 add(value)
+
+        if os.name == "nt":
+            try:
+                import winreg
+
+                reg_checks = (
+                    (winreg.HKEY_CURRENT_USER, r"Software\Tencent\LOL", "InstallPath"),
+                    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Tencent\LOL", "InstallPath"),
+                    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Tencent\LOL", "InstallPath"),
+                )
+                for hive, subkey, val_name in reg_checks:
+                    try:
+                        with winreg.OpenKey(hive, subkey) as reg_key:
+                            val, _ = winreg.QueryValueEx(reg_key, val_name)
+                            if val:
+                                add(str(val).strip().strip('"'))
+                    except OSError:
+                        continue
+            except Exception:
+                pass
         return roots
 
     @staticmethod
